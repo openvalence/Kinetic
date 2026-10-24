@@ -730,7 +730,10 @@ inline float bandHold(float v, float D, float T) {
 
 // The fastest angle at L whose zero-stroke piece to R (R at L's height, at
 // rest) is legal at some length factor: every peak of that piece is linear in
-// the angle. The window gap is the one the angle heads toward.
+// the angle. The window gap is the one the angle heads toward. A factor whose
+// speed, acceleration or jerk bound from its samples so far is no higher than
+// the best already found is left (each bound only falls as the samples go on,
+// so the result is the full scan's).
 // intoFlat: R is a flat knot, so the corner ramp to rest fits in half the span.
 // The end acceleration stays within R's ask (aTarget, aTol) when it has one.
 inline float zeroStrokeMax(const HKnot& L, const HKnot& R, float pL, float dir, const Cfg& c, bool intoFlat) {
@@ -745,13 +748,16 @@ inline float zeroStrokeMax(const HKnot& L, const HKnot& R, float pL, float dir, 
         q.i0 = std::fmin(kLMax, std::fmax(floor, L.lOut * f));
         q.i1 = std::fmin(kLMax, std::fmax(floor, R.lIn * f));
         float pv = 0.0f, pa = 0.0f, pj = 0.0f, px = 0.0f;
-        for (int k = 0; k <= kJudgeN; ++k) {
+        bool beaten = false;
+        for (int k = 0; k <= kJudgeN && !beaten; ++k) {
             const Eval e = evalPiece(q, static_cast<float>(k) / kJudgeN);
             pv = std::fmax(pv, std::fabs(e.v));
             pa = std::fmax(pa, std::fabs(e.a));
             pj = std::fmax(pj, std::fabs(e.j));
             px = std::fmax(px, dir * e.p);
+            beaten = c.lim.vmax * R.slack[0] / pv <= best || c.lim.amax * R.slack[1] / pa <= best || c.lim.jmax * R.slack[2] / pj <= best;
         }
+        if (beaten) continue;
         float s = std::fmin(c.lim.vmax * R.slack[0] / pv, std::fmin(c.lim.amax * R.slack[1] / pa, c.lim.jmax * R.slack[2] / pj));
         if (px > 0.0f) s = std::fmin(s, std::fmax(0.0f, gap) / px);
         if (intoFlat) s = std::fmin(s, c.lim.jmax * R.slack[2] * std::fmax(0.0f, 0.5f * q.T - kTick) / std::fabs(aEndOf(q)));
