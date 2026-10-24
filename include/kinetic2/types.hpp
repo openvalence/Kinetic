@@ -76,6 +76,11 @@ constexpr Junction junctionOf(const Knot& k) {
 // one only where one choice is more accurate in one place and less in another
 // (operator ruling 2026-10-05); the default is the behavior the bench says is
 // optimal. See: Valence RFC-108 (the set).
+// Constraint: KINETIC2_CONDITION is for A/B builds only (kin-quis); firmware
+// and wasm build the default.
+#ifndef KINETIC2_CONDITION
+#define KINETIC2_CONDITION false
+#endif
 struct Config {
     Limits   limits{};
     // How free knots render: 0 crisp (pchip: no overshoot between monotone
@@ -92,6 +97,13 @@ struct Config {
     // renders over a ceiling, reported PieceOverCeiling, the newest knot's
     // included. 0 turns trims off.
     float    trim_max       = 1.0f;
+    // Before the render, knots no motion under the ceilings reaches move to
+    // the farthest it does (conditioner.hpp), reported KnotTrimmed with the
+    // share of the authored chord kept; the render trims only what is left.
+    // Runs the ceilings reach are untouched. Off: the render's trims alone.
+    // Off by default until the solver passes the garbage-stream and nudge
+    // gates (kin-traw, kin-2slb).
+    bool     condition      = KINETIC2_CONDITION;
     // A knot arriving while the axis moves re-plans from the state this far
     // ahead of now; the curve up to there is committed. Long enough that the
     // re-plan never starts inside a piece too short to bend legally, short

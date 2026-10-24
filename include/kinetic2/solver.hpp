@@ -43,6 +43,7 @@
 #include <cstdint>
 #include <limits>
 
+#include "conditioner.hpp"
 #include "engine_piece.hpp"
 #include "handles.hpp"
 #include "profile.hpp"
@@ -110,6 +111,7 @@ struct Workspace {
     float          askSl[kWindowKnots + 2][3];
     Piece          pc[kWindowKnots + 2];     // each knot's built piece this pass (emitRun), the pass loop's
     JudgeMemo      memo;   // kept across solves: its key holds every input
+    Knot           cond[kWindowKnots];   // a run as conditioned (Config::condition)
 };
 
 // ---- HARD --------------------------------------------------------------------
@@ -974,24 +976,43 @@ inline size_t solveWindow(const State& origin, uint64_t origin_us, const Knot* k
     State s = origin;
     uint64_t s_us = origin_us;
     size_t i = 0;
+    // Config::condition: a knot the conditioner moved, or one after it,
+    // reports its trim once, the share of its authored chord kept as
+    // rendered; every report names the authored position. A sample or HARD
+    // knot outside the window is held to it.
+    const bool conditioning = cfg.condition && cfg.trim_max >= 1.0f;
+    auto shareOf = [&](size_t r, size_t first, const State& from) {
+        const float prev = r > first ? out[r - 1].knot_p : from.p, authoredPrev = r > first ? knots[r - 1].p : from.p;
+        const float chord = std::fabs(knots[r].p - prev), miss = std::fabs(out[r].knot_p - knots[r].p);
+        out[r].share = miss == 0.0f ? 1.0f : chord > c.holdEps ? std::fmax(0.0f, 1.0f - miss / chord) : 0.0f;
+        if (out[r].share < 1.0f && std::fabs(knots[r].p - authoredPrev) > c.holdEps)
+            report(AnomalyKind::KnotTrimmed, r, out[r].t_us, knots[r].p, out[r].share);
+    };
+    auto inWindow = [&](const Knot& k) { Knot h = k; h.p = std::fmin(c.hi, std::fmax(c.lo, k.p)); return h; };
     while (i < n) {
         if (knots[i].sample && !knots[i].has_v) {
             // A run of position-only samples: the chase.
             size_t j = i + 1;
             while (j < n && j - i < kWindowKnots && knots[j].sample && !knots[j].has_v) ++j;
-            if (chaseRun(s, s_us, knots + i, j - i, c, out + i, plan ? *plan : cfg.limits)) {
+            bool held = false;
+            for (size_t r = i; conditioning && r < j; ++r) { ws.cond[r - i] = inWindow(knots[r]); held = held || ws.cond[r - i].p != knots[r].p; }
+            if (chaseRun(s, s_us, held ? ws.cond : knots + i, j - i, c, out + i, plan ? *plan : cfg.limits)) {
                 K2T_CHASE(i, j, out);
-                for (size_t r = i; r < j; ++r)
+                for (size_t r = i; r < j; ++r) {
                     if (out[r].infeasible) report(AnomalyKind::PieceOverCeiling, r, out[r].t_us, knots[r].p, out[r].worst);
+                    if (held && ws.cond[r - i].p != knots[r].p) shareOf(r, i, s);
+                }
                 s = State{out[j - 1].p, 0.0f, 0.0f};
                 s_us = out[j - 1].t_us;
                 i = j;
                 continue;
             }
         }
-        if (junctionOf(knots[i]) == Junction::Hard && hardKnot(s, s_us, knots[i], c, out[i])) {
+        const Knot kh = conditioning ? inWindow(knots[i]) : knots[i];
+        if (junctionOf(kh) == Junction::Hard && hardKnot(s, s_us, kh, c, out[i])) {
             K2T_HARD(i, out[i]);
             if (out[i].infeasible) report(AnomalyKind::PieceOverCeiling, i, out[i].t_us, knots[i].p, out[i].worst);
+            if (kh.p != knots[i].p) shareOf(i, i, s);
             s = State{out[i].p, 0.0f, 0.0f};
             s_us = out[i].t_us;
             ++i;
@@ -999,7 +1020,20 @@ inline size_t solveWindow(const State& origin, uint64_t origin_us, const Knot* k
         }
         size_t j = i + 1;
         while (j < n && j - i < kWindowKnots && junctionOf(knots[j]) != Junction::Hard) ++j;
-        renderRun(s, s_us, knots + i, j - i, c, out + i, i, j == n, report, ws, until_us);
+        // trim_max under 1 bounds the render's own trims, which a conditioned
+        // knot's would add to: the conditioner stands aside.
+        if (conditioning && cond::condition(s, s_us, knots + i, j - i, c.lim, c.lo, c.hi, c.holdEps, kMinSpanUs, ws.cond) > 0) {
+            const Knot* kc = ws.cond;
+            auto moved = [&](size_t r) { return kc[r - i].p != knots[r].p || (r > i && kc[r - 1 - i].p != knots[r - 1].p); };
+            auto rep = [&](AnomalyKind k, size_t idx, uint64_t t, float, float d) {
+                if (!(k == AnomalyKind::KnotTrimmed && moved(idx))) report(k, idx, t, knots[idx].p, d);
+            };
+            const State from = s;
+            renderRun(s, s_us, kc, j - i, c, out + i, i, j == n, rep, ws, until_us);
+            for (size_t r = i; r < j; ++r) if (moved(r)) shareOf(r, i, from);
+        } else {
+            renderRun(s, s_us, knots + i, j - i, c, out + i, i, j == n, report, ws, until_us);
+        }
         s = State{out[j - 1].p, out[j - 1].v, out[j - 1].a};
         s_us = out[j - 1].t_us;
         i = j;

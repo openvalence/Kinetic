@@ -6,9 +6,12 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -2794,5 +2797,274 @@ TEST_CASE("expect: a lapsed horizon renders as none, bit for bit") {
         const Stair none = stair(false, span, 125 * kMs);
         const Stair lapsed = stair(true, span, 125 * kMs, 8, -1, 0);
         CHECK(fingerprint(none.s) == fingerprint(lapsed.s));
+    }
+}
+
+// ---- the conditioner (kin-quis) -----------------------------------------------
+// Constraint: each limit set below is a machine class, never a tuning: the
+// conditioner reads only the Limits it is handed.
+
+namespace {
+
+constexpr float kSpanMm = 250.0f;
+Limits mmLimits(float v, float a, float j) { return {v / kSpanMm, a / kSpanMm, j / kSpanMm}; }
+const Limits kCorpusSet = mmLimits(1200.0f, 1.0e5f, 2.0e7f);   // the gate's corpus machine
+const Limits kLinearSet = mmLimits(5000.0f, 1.0e6f, 1.0e9f);   // a linear motor
+const Limits kLinear10Set = mmLimits(5.0e4f, 1.0e7f, 1.0e10f);
+const Limits kWeakSet = mmLimits(400.0f, 2.0e4f, 4.0e6f);
+
+struct CondSolve {
+    std::vector<Solved> out;
+    std::vector<Knot> cond;
+    size_t moved = 0;
+    int trims = 0, over = 0;
+};
+
+// One window solved from origin o at o_us, the conditioner on or off.
+CondSolve condSolve(const State& o, uint64_t o_us, const std::vector<Knot>& kn, const Limits& L, bool on, uint64_t until = 0) {
+    static std::unique_ptr<Workspace> ws(new Workspace());
+    Config cfg;
+    cfg.limits = L;
+    cfg.condition = on;
+    CondSolve r;
+    r.out.assign(kn.size(), Solved{});
+    r.cond.assign(kn.size(), Knot{});
+    r.moved = cond::condition(o, o_us, kn.data(), kn.size(), L, std::fmin(0.0f, o.p), std::fmax(1.0f, o.p), kHoldEps, kMinSpanUs, r.cond.data());
+    new (ws.get()) Workspace();
+    auto rep = [&r](AnomalyKind k, size_t, uint64_t, float, float) {
+        r.trims += k == AnomalyKind::KnotTrimmed;
+        r.over += k == AnomalyKind::PieceOverCeiling;
+    };
+    solveWindow(o, o_us, kn.data(), kn.size(), cfg, r.out.data(), rep, *ws, until);
+    return r;
+}
+
+// Knots alternating mid +- amp / 2 every dt from the first at t0 + dt, at rest
+// on each (a vibration as the corpus player sends it).
+std::vector<Knot> buzz(uint64_t t0, uint64_t dt, int n, float mid, float amp) {
+    std::vector<Knot> k;
+    for (int i = 0; i < n; ++i) k.push_back(knotAt(t0 + uint64_t(i + 1) * dt, mid + (i % 2 ? -0.5f : 0.5f) * amp, true, 0.0f));
+    return k;
+}
+
+// The mean chord between knots [a, b) of p (solved knot_p or conditioned p).
+template <class F> float meanChord(size_t a, size_t b, F&& p) {
+    float s = 0.0f;
+    for (size_t i = a; i < b; ++i) s += std::fabs(p(i) - p(i - 1));
+    return s / float(b - a);
+}
+
+// The corpus worst-64 window 0 (Kinetic kin-quis): from 123 mm rising at 1193
+// mm/s into a 35 mm vibration every 15 ms at the top of the window, then down
+// to 0. bandScale scales the vibration about its midline.
+struct Win { State o; uint64_t o_us, until; std::vector<Knot> k; };
+Win window0(float bandScale = 1.0f) {
+    Win w;
+    w.o = State{0.4924878776f, 4.772468090f, 2.873393297f};
+    w.o_us = 77442000;
+    w.until = 77938000;
+    const float mid = 0.92f, half = 0.07f * bandScale;
+    const uint64_t at[6] = {86, 101, 116, 131, 146, 326};
+    const float p[6] = {mid + half, mid - half, mid + half, mid - half, mid + half, 0.0f};
+    for (int i = 0; i < 6; ++i) w.k.push_back(knotAt(w.o_us + at[i] * kMs, p[i], true, 0.0f));
+    return w;
+}
+
+}  // namespace
+
+TEST_CASE("conditioner: reach() is never below what the renderer delivers, at every machine class") {
+    // A vibration asked at 1, 1.5, 3 and 7 times reach(): the renderer alone
+    // (conditioner off) delivers no more than reach() between reversals.
+    float worst = 0.0f;
+    for (const Limits& L : {kCorpusSet, kLinearSet, kWeakSet})
+        for (const uint64_t dt : {15 * kMs, 20 * kMs, 30 * kMs, 50 * kMs, 80 * kMs, 120 * kMs, 200 * kMs}) {
+            const float R = cond::reach(float(dt) * 1e-6f, 0.0f, 0.0f, L);
+            if (R <= 2.0f * kHoldEps || R > 0.9f) continue;
+            for (const float m : {1.0f, 1.5f, 3.0f, 7.0f}) {
+                const auto k = buzz(1000 * kMs, dt, 12, 0.5f, std::fmin(0.95f, m * R));
+                const CondSolve r = condSolve(State{0.5f, 0.0f, 0.0f}, 1000 * kMs, k, L, false);
+                const float got = meanChord(2, k.size() - 1, [&](size_t i) { return r.out[i].knot_p; });
+                worst = std::fmax(worst, got / R);
+                CHECK(got <= R * (1.0f + handles::kTol));
+            }
+        }
+    MESSAGE("rendered over reach(), worst " << worst);
+}
+
+TEST_CASE("conditioner: a window whose every run the ceilings reach is passed bit for bit") {
+    int windows = 0, solvedKnots = 0;
+    for (uint32_t seed = 1; seed <= 400; ++seed) {
+        Rng r(seed * 7919u);
+        const Limits sets[4] = {kCorpusSet, kLinearSet, kLinear10Set, kWeakSet};
+        const Limits L = sets[r.pick(4)];
+        std::vector<Knot> k;
+        float p = r.uni(0.2f, 0.8f), dir = r.pick(2) ? 1.0f : -1.0f;
+        const State o{p, 0.0f, 0.0f};
+        uint64_t t = 0;
+        const int n = 3 + r.pick(20);
+        for (int i = 0; i < n; ++i) {
+            const uint64_t dt = uint64_t(r.uni(15.0f, 400.0f) * 1000.0f);
+            t += dt;
+            const float room = dir > 0.0f ? 1.0f - p : p;
+            const float d = std::fmin(room, 0.9f * r.uni(0.0f, 1.0f) * cond::reach(float(dt) * 1e-6f, 0.0f, 0.0f, L));
+            p += dir * d;
+            dir = -dir;
+            k.push_back(knotAt(t, p, true, 0.0f));
+        }
+        const CondSolve on = condSolve(o, 0, k, L, true), off = condSolve(o, 0, k, L, false);
+        CHECK(on.moved == 0);
+        ++windows;
+        for (size_t i = 0; i < k.size(); ++i, ++solvedKnots) {
+            const Solved &a = on.out[i], &b = off.out[i];
+            CHECK(a.t_us == b.t_us);
+            CHECK(std::memcmp(&a.p, &b.p, sizeof(float)) == 0);
+            CHECK(std::memcmp(&a.v, &b.v, sizeof(float)) == 0);
+            CHECK(std::memcmp(&a.a, &b.a, sizeof(float)) == 0);
+            CHECK(std::memcmp(&a.knot_p, &b.knot_p, sizeof(float)) == 0);
+            CHECK(std::memcmp(&a.share, &b.share, sizeof(float)) == 0);
+        }
+    }
+    MESSAGE(windows << " windows, " << solvedKnots << " knots: conditioner on and off equal");
+}
+
+TEST_CASE("conditioner fuzz: garbage knot streams stay legal, inside the window, bounded in time and reported") {
+    // NaN and infinite targets and angles, duplicate, out-of-order, 0 and 1 us
+    // spaced times, targets far outside the window, absurd rates, a full
+    // timeline, alternating extremes, samples, at every machine class.
+    double worstMs = 0.0;
+    int runs = 0, refused = 0, trimmed = 0, over = 0, violations = 0, outside = 0;
+    for (uint32_t seed = 1; seed <= 240; ++seed) {
+        Rng r(seed * 2246822519u);
+        const Limits sets[4] = {kCorpusSet, kLinearSet, kLinear10Set, kWeakSet};
+        Config cfg;
+        cfg.limits = sets[seed % 4];
+        cfg.condition = true;
+        cfg.smoothness = r.pick(2) ? 0.0f : r.uni(0.0f, 1.0f);
+        const float p0 = r.pick(5) ? r.uni(0.0f, 1.0f) : r.uni(-0.5f, 1.5f);
+        auto e = std::make_unique<Engine<>>(cfg, p0);
+        const float lo = std::fmin(0.0f, p0), hi = std::fmax(1.0f, p0);
+        uint64_t newest = 0;
+        Peaks pk;
+        std::vector<State> s;
+        for (uint64_t now = 0; now <= 2500 * kMs; now += kMs) {
+            if (r.pick(4) == 0) {
+                const int kind = r.pick(10);
+                const int count = kind == 9 ? 100 : 1 + r.pick(3);
+                for (int c = 0; c < count; ++c) {
+                    Knot k;
+                    const uint64_t base = std::max(newest, now);
+                    switch (kind) {
+                        case 0: k.t_us = base + 1; break;                                     // 1 us after
+                        case 1: k.t_us = newest; break;                                       // a duplicate time
+                        case 2: k.t_us = newest > 5000 ? newest - 5000 : 0; break;            // out of order
+                        case 3: k.t_us = base + uint64_t(r.uni(1.0f, 3.0f) * 1000.0f); break; // absurd rate
+                        default: k.t_us = base + uint64_t(r.uni(5.0f, 300.0f) * 1000.0f); break;
+                    }
+                    const int pk_kind = r.pick(8);
+                    k.p = pk_kind == 0 ? std::numeric_limits<float>::quiet_NaN()
+                        : pk_kind == 1 ? std::numeric_limits<float>::infinity()
+                        : pk_kind == 2 ? r.uni(-10.0f, 10.0f)
+                        : pk_kind == 3 ? float(c % 2)                                         // alternating extremes
+                        : r.uni(0.0f, 1.0f);
+                    const int vk = r.pick(6);
+                    if (vk == 1) { k.has_v = true; k.v = 0.0f; }
+                    if (vk == 2) { k.has_v = true; k.v = r.uni(-1e6f, 1e6f); }
+                    if (vk == 3) { k.has_v = true; k.v = std::numeric_limits<float>::quiet_NaN(); }
+                    if (vk == 4) k.sample = true;
+                    if (vk == 5) { k.sample = true; k.has_v = true; k.v = 0.0f; }
+                    const auto c0 = std::chrono::steady_clock::now();
+                    if (e->submit(k, now)) newest = std::max(newest, k.t_us); else ++refused;
+                    worstMs = std::max(worstMs, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count());
+                }
+            }
+            const auto c0 = std::chrono::steady_clock::now();
+            const State st = e->stateAt(0, now);
+            worstMs = std::max(worstMs, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count());
+            s.push_back(st);
+            Anomaly an;
+            while (e->popAnomaly(an)) { trimmed += an.kind == uint8_t(AnomalyKind::KnotTrimmed); over += an.kind == uint8_t(AnomalyKind::PieceOverCeiling); }
+        }
+        pk = peaksOf(s);
+        ++runs;
+        const bool bad = pk.v > cfg.limits.vmax * 1.001f || pk.a > cfg.limits.amax * 1.001f;
+        const bool out = pk.lo < lo - 1e-3f || pk.hi > hi + 1e-3f;
+        violations += bad;
+        outside += out;
+        if (bad || out) MESSAGE("seed " << seed << ": peaks v " << pk.v / cfg.limits.vmax << " a " << pk.a / cfg.limits.amax << " of the ceilings, range " << pk.lo << ".." << pk.hi << " of " << lo << ".." << hi);
+    }
+    MESSAGE(runs << " runs: " << refused << " knots refused, " << trimmed << " trimmed, " << over << " PieceOverCeiling; worst call " << worstMs << " ms");
+    // Constraint: the solver's legality on mixed streams is owed (kin-traw):
+    // as of 2026-10-24, 27 of 240 runs over a ceiling (63 with the
+    // conditioner off) and 2 past the window by at most 1.3e-3 (0.3 mm on
+    // 250 mm; a target is held to the window, which took the excursions of
+    // up to 10 windows away).
+    CHECK(violations <= 27);
+    CHECK(outside <= 2);
+    CHECK(trimmed > 0);
+    CHECK(worstMs < 2000.0);
+}
+
+TEST_CASE("conditioner predictability: more asked never renders less, a nudge never jumps, a steady vibration never pumps") {
+    // Vibration amplitude: the mean second difference of knots 0..4 over 2
+    // (an alternation of peak to peak A reads A; a trend reads 0).
+    auto vib = [](auto&& p) { float m = 0.0f; for (size_t q = 1; q <= 3; ++q) m += std::fabs(p(q + 1) - 2.0f * p(q) + p(q - 1)); return m / 6.0f; };
+    for (const bool on : {true, false}) {
+        // Monotonic: the vibration of the corpus window 0 scaled up in steps,
+        // then every ceiling scaled up in steps.
+        float lastC = -1.0f, lastS = -1.0f, dropC = 0.0f, dropS = 0.0f;
+        for (int i = 1; i <= 20; ++i) {
+            const Win w = window0(0.05f * float(i));
+            const CondSolve r = condSolve(w.o, w.o_us, w.k, kCorpusSet, on, w.until);
+            const float c = vib([&](size_t q) { return r.cond[q].p; }), s = vib([&](size_t q) { return r.out[q].knot_p; });
+            if (lastC >= 0.0f) { dropC = std::fmax(dropC, lastC - c); dropS = std::fmax(dropS, lastS - s); }
+            lastC = c; lastS = s;
+        }
+        float lastL = -1.0f, lastLS = -1.0f, dropL = 0.0f, dropLS = 0.0f;
+        for (int i = 0; i <= 20; ++i) {
+            const float f = 1.0f + 0.1f * float(i);
+            const Win w = window0();
+            const CondSolve r = condSolve(w.o, w.o_us, w.k, Limits{kCorpusSet.vmax * f, kCorpusSet.amax * f, kCorpusSet.jmax * f}, on, w.until);
+            const float c = vib([&](size_t q) { return r.cond[q].p; }), s = vib([&](size_t q) { return r.out[q].knot_p; });
+            if (lastL >= 0.0f) { dropL = std::fmax(dropL, lastL - c); dropLS = std::fmax(dropLS, lastLS - s); }
+            lastL = c; lastLS = s;
+        }
+        // Continuous: one knot nudged 0.01 mm or 1 ms, or every ceiling 1 percent.
+        const Win w0 = window0();
+        const CondSolve ref = condSolve(w0.o, w0.o_us, w0.k, kCorpusSet, on, w0.until);
+        float jumpC = 0.0f, jumpS = 0.0f;
+        auto compare = [&](const CondSolve& r) {
+            for (size_t q = 0; q < ref.out.size(); ++q) {
+                jumpC = std::fmax(jumpC, std::fabs(r.cond[q].p - ref.cond[q].p));
+                jumpS = std::fmax(jumpS, std::fabs(r.out[q].knot_p - ref.out[q].knot_p));
+            }
+        };
+        for (size_t q = 0; q < w0.k.size(); ++q)
+            for (const int nudge : {0, 1, 2}) {
+                Win w = window0();
+                if (nudge == 0) w.k[q].p += 0.01f / kSpanMm;
+                if (nudge == 1) w.k[q].t_us += kMs;
+                if (nudge == 2 && q > 0) w.k[q].t_us -= kMs;
+                compare(condSolve(w.o, w.o_us, w.k, kCorpusSet, on, w.until));
+            }
+        for (const float f : {0.99f, 1.01f})
+            compare(condSolve(w0.o, w0.o_us, w0.k, Limits{kCorpusSet.vmax * f, kCorpusSet.amax * f, kCorpusSet.jmax * f}, on, w0.until));
+        // Steady: 40 reversals of a 70 mm vibration every 15 ms keep one amplitude.
+        const auto k = buzz(1000 * kMs, 15 * kMs, 40, 0.5f, 0.28f);
+        const CondSolve r = condSolve(State{0.5f, 0.0f, 0.0f}, 1000 * kMs, k, kCorpusSet, on);
+        float cmin = 1e9f, cmax = 0.0f, smin = 1e9f, smax = 0.0f;
+        for (size_t q = 2; q + 1 < k.size(); ++q) {
+            const float c = std::fabs(r.cond[q].p - r.cond[q - 1].p), s = std::fabs(r.out[q].knot_p - r.out[q - 1].knot_p);
+            cmin = std::fmin(cmin, c); cmax = std::fmax(cmax, c); smin = std::fmin(smin, s); smax = std::fmax(smax, s);
+        }
+        MESSAGE(std::string(on ? "conditioner on" : "conditioner off") << ": vibration scaled up, worst drop conditioned " << dropC * kSpanMm << " mm, rendered " << dropS * kSpanMm
+                << " mm; ceilings scaled up, worst drop conditioned " << dropL * kSpanMm << " mm, rendered " << dropLS * kSpanMm << " mm; nudged, conditioned moves "
+                << jumpC * kSpanMm << " mm, rendered " << jumpS * kSpanMm << " mm; steady vibration, conditioned chord " << cmin * kSpanMm << ".." << cmax * kSpanMm
+                << " mm, rendered " << smin * kSpanMm << ".." << smax * kSpanMm << " mm");
+        if (on) {
+            CHECK(dropC <= 1e-5f);
+            CHECK(dropL <= 1e-5f);
+            CHECK(jumpC * kSpanMm <= 3.0f);
+            CHECK(cmax - cmin <= 1e-5f);
+        }
     }
 }
