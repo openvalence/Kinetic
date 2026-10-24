@@ -668,8 +668,13 @@ inline void renderRun(const State& s, uint64_t s_us, const Knot* kn, size_t cnt,
         // Speed and acceleration tighten from what the render itself reads of
         // the piece (a lead ramp can put the built piece over while the
         // render is well inside), by at most half per pass.
-        // seed: o is r's own piece or corner ramp.
-        auto tighten = [&](int r, const handles::Over& o, bool seed = false) {
+        // seed: o is r's own piece or corner ramp. resid: the ceilings (bit x)
+        // whose excess no share answers once it stalls (kin-5g6c). An excess
+        // of the piece into the first knot no greater than the origin's own
+        // (its speed or acceleration over a ceiling) is the origin's: never
+        // asked (kin-5g6c).
+        const float origin[3] = {std::fabs(s.v) / c.lim.vmax, std::fabs(s.a) / c.lim.amax, 0.0f};
+        auto tighten = [&](int r, const handles::Over& o, bool seed = false, unsigned resid = 0) {
             if (r >= m) return;
             handles::Over rp;
             overMemo(&ws.memo, handles::pieceOf(k, r - 1), handles::rendered(k[r - 1]), c, &rp);
@@ -677,6 +682,9 @@ inline void renderRun(const State& s, uint64_t s_us, const Knot* kn, size_t cnt,
             for (int x = 0; x < 3; ++x) {
                 const float w = std::fmax(rs[x], o.x);
                 if (w <= 1.0f + 0.5f * handles::kTol) continue;
+                if (r == 1 && w <= origin[x] * (1.0f + 0.5f * handles::kTol)) continue;
+                const bool stalled = !(w < ws.last[r][x] * (1.0f - 0.5f * handles::kTol));
+                if ((resid >> x & 1u) && stalled) continue;
                 ws.ask[r][x] = std::fmax(ws.ask[r][x], w);
                 const float s = std::fmin(k[r].slack[x], std::fmax(own[x], 0.5f * k[r].slack[x]));
                 float t = s * (1.0f - 0.5f * handles::kTol) / w;
@@ -685,7 +693,7 @@ inline void renderRun(const State& s, uint64_t s_us, const Knot* kn, size_t cnt,
                 // answers reaches its floor. Constraint: never the floor on a
                 // hair alone (an ask that stalls once and answers the next
                 // step went infeasible at the floor, j up to 7.6, kin-f0yr).
-                if (!(w < ws.last[r][x] * (1.0f - 0.5f * handles::kTol)))
+                if (stalled)
                     t = std::fmin(t, std::fmin(kSlackStep, k[r].slack[x]) * k[r].slack[x]);
                 if (w == ws.last[r][x]) t = kSlackFloor;
                 t = std::fmax(kSlackFloor, t);
@@ -749,8 +757,19 @@ inline void renderRun(const State& s, uint64_t s_us, const Knot* kn, size_t cnt,
                 const handles::Over pr = profOver(o.ramp, c);
                 over = over || std::fmax(pr.v, std::fmax(pr.a, pr.x)) > 1.0f + handles::kTol;
                 built[r] = std::fmax(built[r], std::fmax(std::fmax(pr.v, pr.a), std::fmax(pr.j, pr.x)));
-                tighten(r, pr, true);
-                tighten(r + 1, pr);
+                // Constraint: the ramp's start is the head's end, on the piece into
+                // r; when that piece is infeasible, an excess at the start (not
+                // its end, a peak inside or the window) that a tightening did not
+                // cut is the residual it forces: reported, never re-asked. Both
+                // shares answer the rest (the angle at r moves both ends).
+                unsigned resid = 0;
+                if (o.infeasible && !(pr.x > 1.0f)) {
+                    const State e = Profile::step(o.ramp.s0, o.ramp.jerk[0], o.ramp.dt[0]);
+                    if (std::fabs(o.ramp.s0.v) / c.lim.vmax >= pr.v && std::fabs(e.v) / c.lim.vmax < pr.v) resid |= 1u;
+                    if (std::fabs(o.ramp.s0.a) / c.lim.amax >= pr.a && std::fabs(e.a) / c.lim.amax < pr.a) resid |= 2u;
+                }
+                tighten(r, pr, true, resid);
+                tighten(r + 1, pr, false, resid);
             }
             // The newest knot of a window may be the last: the engine brakes
             // from it, inside the window. An authored angle is held lower.
