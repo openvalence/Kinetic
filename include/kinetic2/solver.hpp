@@ -11,8 +11,8 @@
 //   whole trim is legal for speed, acceleration and the window; a G1 knot
 //   whose corner ramp has no room keeps a jerk step, rendered and reported
 //   PieceOverCeiling with its worst ratio (operator ruling owed, kin-y6e).
-//   Only a HARD knot (a live jog) may land after its time, at the end of
-//   Profile::point.
+//   Only a HARD knot (a live jog, or the tail of a run the pass cap stopped)
+//   may land after its time, at the end of Profile::point.
 // - Every built piece is judged as the 1 ms grid reads it (the piece, its
 //   lead and start correction, the steps beside it, the last knot's brake);
 //   nothing over a ceiling is silent. A built piece over a ceiling tightens
@@ -595,11 +595,16 @@ inline void emitRun(const handles::HKnot* k, const uint64_t* te, int m, int me, 
 // nothing; what is still over after that is reported PieceOverCeiling.
 // Converges by construction: every pass that renders again lowered a share
 // (a slack, held to kSlackFloor; the last knot's rail or cap), each only ever
-// down. kSlackCap bounds it; a run the cap stops reports every piece still
-// asking (PieceOverCeiling), never a time stretch. A run the passes leave over
-// speed, acceleration or the window (only jerk may be over, reported) takes
-// passes on with emitRun's rescue, one at least.
-inline constexpr int   kSlackCap   = 16;
+// down. kSlackCap bounds it; a run the cap stops plays HARD point moves from
+// its first piece still asking on, reported PieceOverCeiling (kin-pfbw). A
+// run the passes leave over speed, acceleration or the window (only jerk may
+// be over, reported) takes passes on with emitRun's rescue, one at least.
+// Constraint: KINETIC2_SLACK_CAP is for the suites and cap sweeps only (a
+// forced cap); firmware and wasm build the default.
+#ifndef KINETIC2_SLACK_CAP
+#define KINETIC2_SLACK_CAP 16
+#endif
+inline constexpr int   kSlackCap   = KINETIC2_SLACK_CAP;
 // A ceiling no tightening reaches (a jerk step at a corner) stops here: a
 // share near zero ranked the least-over fit by a ceiling no piece can meet.
 inline constexpr float kSlackFloor = 0.25f;
@@ -811,9 +816,27 @@ inline void renderRun(const State& s, uint64_t s_us, const Knot* kn, size_t cnt,
     // trim and reported (kin-y6e rule 5); after the cap, every piece still
     // asking to tighten.
     const float bar = 1.0f + (capped ? 0.5f : 1.0f) * handles::kTol;
-    for (int r = 1; r < me; ++r) {
+    // Constraint: a run the cap stops never renders a piece it left asking.
+    // From the first such knot (rf) on, every knot is a HARD point move from
+    // the state before it, landing at rest on it (hardKnot: inside the
+    // ceilings and the window from any state that can stop there, at its time
+    // or the move's end); rf steps back while the move from its state cannot.
+    // Reported PieceOverCeiling with the ratio its piece asked (kin-pfbw).
+    int rf = me;
+    for (int r = 1; capped && r < me; ++r)
+        if (ws.built[r] > bar) { rf = r; break; }
+    for (; rf > 1 && rf < me; --rf) {
+        Solved h;
+        const Solved& p = out[rf - 2];
+        if (!hardKnot(State{p.p, p.v, p.a}, p.t_us, kn[rf - 1], c, h) || !h.infeasible) break;
+    }
+    for (int r = 1; r < rf; ++r) {
         Solved& o = out[r - 1];
         if (ws.built[r] > bar) { o.infeasible = true; o.worst = std::fmax(o.worst, ws.built[r]); }
+    }
+    for (int r = rf; r < me; ++r) {
+        const Solved* p = r > 1 ? &out[r - 2] : nullptr;
+        (void)hardKnot(p ? State{p->p, p->v, p->a} : s, p ? p->t_us : s_us, kn[r - 1], c, out[r - 1]);
     }
     K2T_RUN_END(out, me);
     for (int r = 1; r < me; ++r) {
@@ -822,9 +845,10 @@ inline void renderRun(const State& s, uint64_t s_us, const Knot* kn, size_t cnt,
         const size_t idx = base + size_t(r - 1);
         if (o.clamped) report(AnomalyKind::EndVelClamped, idx, o.t_us, K.p, o.v);
         const float authoredPrev = r > 1 ? kn[r - 2].p : s.p;
-        if (k[r].dp != 0.0f && std::fabs(K.p - authoredPrev) > c.holdEps)
+        if (r < rf && k[r].dp != 0.0f && std::fabs(K.p - authoredPrev) > c.holdEps)
             report(AnomalyKind::KnotTrimmed, idx, o.t_us, K.p, o.share);
-        if (o.infeasible) report(AnomalyKind::PieceOverCeiling, idx, o.t_us, K.p, o.worst);
+        if (o.infeasible || (r >= rf && (r == rf || ws.built[r] > bar)))
+            report(AnomalyKind::PieceOverCeiling, idx, o.t_us, K.p, std::fmax(o.infeasible ? o.worst : 0.0f, ws.built[r]));
     }
 }
 
