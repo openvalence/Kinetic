@@ -11,8 +11,8 @@
 //   whole trim is legal for speed, acceleration and the window; a G1 knot
 //   whose corner ramp has no room keeps a jerk step, rendered and reported
 //   PieceOverCeiling with its worst ratio (operator ruling owed, kin-y6e).
-//   Only a HARD knot (a live jog) may land after its time, at the end of
-//   Profile::point.
+//   Only a HARD knot (a live jog, or the tail of a run the pass cap stopped)
+//   may land after its time, at the end of Profile::point.
 // - Every built piece is judged as the 1 ms grid reads it (the piece, its
 //   lead and start correction, the steps beside it, the last knot's brake);
 //   nothing over a ceiling is silent. A built piece over a ceiling tightens
@@ -41,6 +41,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 #include "engine_piece.hpp"
 #include "handles.hpp"
@@ -104,6 +105,9 @@ struct Workspace {
     // tightening (the passes before this one) and the worst one this pass.
     float          last[kWindowKnots + 2][3];
     float          ask[kWindowKnots + 2][3];
+    // The share each was asked under (the render's, before this pass tightens).
+    float          lastSl[kWindowKnots + 2][3];
+    float          askSl[kWindowKnots + 2][3];
     Piece          pc[kWindowKnots + 2];     // each knot's built piece this pass (emitRun), the pass loop's
     JudgeMemo      memo;   // kept across solves: its key holds every input
 };
@@ -382,6 +386,23 @@ inline float builtOver(const Piece& pc, const handles::Cfg& c, JudgeMemo* m) {
     return w;
 }
 
+// Whether a built piece and its lead ramp are within the legality bar.
+// Constraint: a bounded judge (exits at the first peak over its ceiling) that
+// bypasses the JudgeMemo, which holds unbounded verdicts only. Its exit sits 8
+// float epsilons above the bar: the exit compares a peak against a product, the
+// verdict a division, and at the bar itself the two round apart (51 corpus
+// candidates). Below that margin the ratio is the unbounded one, so the verdict
+// equals builtOver(...) <= bar; emitRun judges the chosen piece unbounded.
+inline bool builtLegal(const Piece& pc, const handles::Cfg& c) {
+    const float bar = 1.0f + handles::kTol;
+    const float stop = bar * (1.0f + 8.0f * std::numeric_limits<float>::epsilon());
+    if (pc.has_lead) {
+        const handles::Over pl = profOver(pc.lead, c);
+        if (std::fmax(std::fmax(pl.v, pl.a), std::fmax(pl.j, pl.x)) > bar) return false;
+    }
+    return handles::overOf(pc.q, pc.p0, c, stop) <= bar;
+}
+
 // The piece emitRun builds from s at s_us (where the piece before it ends)
 // into o: q is the rendered piece into o from q_us, and o carries the
 // render's knot (t_us, p, v, a_in, i0, i1, worst).
@@ -415,7 +436,7 @@ inline Piece buildInto(const handles::Piece& q, uint64_t q_us, const State& s, u
                 const float f = handles::ksAt(idx);
                 const float i0 = handles::clampL(o.i0 * f), i1 = handles::clampL(o.i1 * f);
                 const Piece t = Piece::bezier(s_us, s, o.t_us, State{o.p, o.v, o.a_in}, i0, i1, c.lim, false, keep != 0, m);
-                if (builtOver(t, c, m) <= 1.0f + handles::kTol) { o.i0 = i0; o.i1 = i1; o.keep_lengths = keep != 0; in = t; found = true; }
+                if (builtLegal(t, c)) { o.i0 = i0; o.i1 = i1; o.keep_lengths = keep != 0; in = t; found = true; }
             }
     }
     return in;
@@ -577,17 +598,25 @@ inline void emitRun(const handles::HKnot* k, const uint64_t* te, int m, int me, 
 // nothing; what is still over after that is reported PieceOverCeiling.
 // Converges by construction: every pass that renders again lowered a share
 // (a slack, held to kSlackFloor; the last knot's rail or cap), each only ever
-// down. kSlackCap bounds it; a run the cap stops reports every piece still
-// asking (PieceOverCeiling), never a time stretch. A run the passes leave over
-// speed, acceleration or the window (only jerk may be over, reported) takes
-// passes on with emitRun's rescue, one at least.
-inline constexpr int   kSlackCap   = 16;
+// down. kSlackCap bounds it; a run the cap stops plays HARD point moves from
+// its first piece still asking on, reported PieceOverCeiling (kin-pfbw). A
+// run the passes leave over speed, acceleration or the window (only jerk may
+// be over, reported) takes passes on with emitRun's rescue, one at least.
+// Constraint: KINETIC2_SLACK_CAP is for the suites and cap sweeps only (a
+// forced cap); firmware and wasm build the default.
+#ifndef KINETIC2_SLACK_CAP
+#define KINETIC2_SLACK_CAP 16
+#endif
+inline constexpr int   kSlackCap   = KINETIC2_SLACK_CAP;
 // A ceiling no tightening reaches (a jerk step at a corner) stops here: a
 // share near zero ranked the least-over fit by a ceiling no piece can meet.
 inline constexpr float kSlackFloor = 0.25f;
 // A tightening that did not cut its excess lowers the share at least this
-// much the next time; one that left the excess bit for bit where it was (the
-// share does not reach it) takes kSlackFloor at once.
+// much the next time, and once the share is below it, by the share itself
+// (0.9, 0.81, 0.66, 0.43: an excess the share cannot reach, such as a corner ramp
+// on an infeasible piece, meets the floor in a few passes, not 27 at 0.95);
+// one that left the excess bit for bit where it was (the share does not
+// reach it) takes kSlackFloor at once. Measured basis: kin-f0yr.
 inline constexpr float kSlackStep  = 0.95f;
 // until_us: a successor is expected until then (Engine::expect; 0 none). The
 // newest knot, free and not a sample, then renders through toward a
@@ -647,8 +676,14 @@ inline void renderRun(const State& s, uint64_t s_us, const Knot* kn, size_t cnt,
         // Speed and acceleration tighten from what the render itself reads of
         // the piece (a lead ramp can put the built piece over while the
         // render is well inside), by at most half per pass.
-        // seed: o is r's own piece or corner ramp.
-        auto tighten = [&](int r, const handles::Over& o, bool seed = false) {
+        // seed: o is r's own piece or corner ramp. lead: o is the origin's built
+        // piece on a lead ramp. resid: the ceilings (bit x)
+        // whose excess no share answers once it stalls (kin-5g6c). An excess
+        // of the piece into the first knot no greater than the origin's own
+        // (its speed or acceleration over a ceiling) is the origin's: never
+        // asked (kin-5g6c).
+        const float origin[3] = {std::fabs(s.v) / c.lim.vmax, std::fabs(s.a) / c.lim.amax, 0.0f};
+        auto tighten = [&](int r, const handles::Over& o, bool seed = false, unsigned resid = 0, bool lead = false) {
             if (r >= m) return;
             handles::Over rp;
             overMemo(&ws.memo, handles::pieceOf(k, r - 1), handles::rendered(k[r - 1]), c, &rp);
@@ -656,12 +691,30 @@ inline void renderRun(const State& s, uint64_t s_us, const Knot* kn, size_t cnt,
             for (int x = 0; x < 3; ++x) {
                 const float w = std::fmax(rs[x], o.x);
                 if (w <= 1.0f + 0.5f * handles::kTol) continue;
+                if (r == 1 && w <= origin[x] * (1.0f + 0.5f * handles::kTol)) continue;
+                const bool stalled = !(w < ws.last[r][x] * (1.0f - 0.5f * handles::kTol));
+                if ((resid >> x & 1u) && stalled) continue;
+                if (ws.ask[r][x] == 0.0f) ws.askSl[r][x] = k[r].slack[x];
                 ws.ask[r][x] = std::fmax(ws.ask[r][x], w);
                 const float s = std::fmin(k[r].slack[x], std::fmax(own[x], 0.5f * k[r].slack[x]));
                 float t = s * (1.0f - 0.5f * handles::kTol) / w;
                 // Stalled (the last tightening did not cut the excess): at
-                // least kSlackStep, so a share no fit answers reaches its floor.
-                if (!(w < ws.last[r][x] * (1.0f - 0.5f * handles::kTol))) t = std::fmin(t, kSlackStep * k[r].slack[x]);
+                // least kSlackStep, squared below it, so a share no fit
+                // answers reaches its floor. Constraint: never the floor on a
+                // hair alone (an ask that stalls once and answers the next
+                // step went infeasible at the floor, j up to 7.6, kin-f0yr).
+                if (stalled)
+                    t = std::fmin(t, std::fmin(kSlackStep, k[r].slack[x]) * k[r].slack[x]);
+                // lead: the origin's built piece starts on a lead ramp, which takes a
+                // fixed part of its span, so its excess answers the share less than in
+                // proportion. The last two asks give e, the share of the cut asked
+                // that the excess answered, and this cut is the one needed over e.
+                // Constraints: that piece only (for every ask it ended cascades on new
+                // reports, kin-vlk3); + - * / only, so every target rounds it alike.
+                else if (lead && ws.last[r][x] < INFINITY && ws.lastSl[r][x] > k[r].slack[x]) {
+                    const float e = (1.0f - w / ws.last[r][x]) / (1.0f - k[r].slack[x] / ws.lastSl[r][x]);
+                    if (e >= 0.5f && e < 1.0f) t = std::fmin(t, k[r].slack[x] * (1.0f - (1.0f - (1.0f - 0.5f * handles::kTol) / w) / e));
+                }
                 if (w == ws.last[r][x]) t = kSlackFloor;
                 t = std::fmax(kSlackFloor, t);
                 if (t < k[r].slack[x]) {
@@ -718,14 +771,25 @@ inline void renderRun(const State& s, uint64_t s_us, const Knot* kn, size_t cnt,
                 built[r] = std::fmax(w, step_ratio);
                 over = over || std::fmax(po.v, std::fmax(po.a, po.x)) > 1.0f + handles::kTol;
                 po.j = std::fmax(po.j, step_ratio);
-                if (!o.infeasible) tighten(r, po, true);
+                if (!o.infeasible) tighten(r, po, true, 0, pc.has_lead && r == 1);
             }
             if (o.corner) {
                 const handles::Over pr = profOver(o.ramp, c);
                 over = over || std::fmax(pr.v, std::fmax(pr.a, pr.x)) > 1.0f + handles::kTol;
                 built[r] = std::fmax(built[r], std::fmax(std::fmax(pr.v, pr.a), std::fmax(pr.j, pr.x)));
-                tighten(r, pr, true);
-                tighten(r + 1, pr);
+                // Constraint: the ramp's start is the head's end, on the piece into
+                // r; when that piece is infeasible, an excess at the start (not
+                // its end, a peak inside or the window) that a tightening did not
+                // cut is the residual it forces: reported, never re-asked. Both
+                // shares answer the rest (the angle at r moves both ends).
+                unsigned resid = 0;
+                if (o.infeasible && !(pr.x > 1.0f)) {
+                    const State e = Profile::step(o.ramp.s0, o.ramp.jerk[0], o.ramp.dt[0]);
+                    if (std::fabs(o.ramp.s0.v) / c.lim.vmax >= pr.v && std::fabs(e.v) / c.lim.vmax < pr.v) resid |= 1u;
+                    if (std::fabs(o.ramp.s0.a) / c.lim.amax >= pr.a && std::fabs(e.a) / c.lim.amax < pr.a) resid |= 2u;
+                }
+                tighten(r, pr, true, resid);
+                tighten(r + 1, pr, false, resid);
             }
             // The newest knot of a window may be the last: the engine brakes
             // from it, inside the window. An authored angle is held lower.
@@ -755,7 +819,7 @@ inline void renderRun(const State& s, uint64_t s_us, const Knot* kn, size_t cnt,
         K2T_PASS_END(k, built, me, again, over);
         for (int r = 0; r < m; ++r)
             for (int x = 0; x < 3; ++x)
-                if (ws.ask[r][x] > 0.0f) { ws.last[r][x] = ws.ask[r][x]; ws.ask[r][x] = 0.0f; }
+                if (ws.ask[r][x] > 0.0f) { ws.last[r][x] = ws.ask[r][x]; ws.lastSl[r][x] = ws.askSl[r][x]; ws.ask[r][x] = 0.0f; }
         if (!again || final) {
             if (over && !rescue) { rescue = true; continue; }
             capped = final && again;
@@ -767,9 +831,27 @@ inline void renderRun(const State& s, uint64_t s_us, const Knot* kn, size_t cnt,
     // trim and reported (kin-y6e rule 5); after the cap, every piece still
     // asking to tighten.
     const float bar = 1.0f + (capped ? 0.5f : 1.0f) * handles::kTol;
-    for (int r = 1; r < me; ++r) {
+    // Constraint: a run the cap stops never renders a piece it left asking.
+    // From the first such knot (rf) on, every knot is a HARD point move from
+    // the state before it, landing at rest on it (hardKnot: inside the
+    // ceilings and the window from any state that can stop there, at its time
+    // or the move's end); rf steps back while the move from its state cannot.
+    // Reported PieceOverCeiling with the ratio its piece asked (kin-pfbw).
+    int rf = me;
+    for (int r = 1; capped && r < me; ++r)
+        if (ws.built[r] > bar) { rf = r; break; }
+    for (; rf > 1 && rf < me; --rf) {
+        Solved h;
+        const Solved& p = out[rf - 2];
+        if (!hardKnot(State{p.p, p.v, p.a}, p.t_us, kn[rf - 1], c, h) || !h.infeasible) break;
+    }
+    for (int r = 1; r < rf; ++r) {
         Solved& o = out[r - 1];
         if (ws.built[r] > bar) { o.infeasible = true; o.worst = std::fmax(o.worst, ws.built[r]); }
+    }
+    for (int r = rf; r < me; ++r) {
+        const Solved* p = r > 1 ? &out[r - 2] : nullptr;
+        (void)hardKnot(p ? State{p->p, p->v, p->a} : s, p ? p->t_us : s_us, kn[r - 1], c, out[r - 1]);
     }
     K2T_RUN_END(out, me);
     for (int r = 1; r < me; ++r) {
@@ -778,9 +860,10 @@ inline void renderRun(const State& s, uint64_t s_us, const Knot* kn, size_t cnt,
         const size_t idx = base + size_t(r - 1);
         if (o.clamped) report(AnomalyKind::EndVelClamped, idx, o.t_us, K.p, o.v);
         const float authoredPrev = r > 1 ? kn[r - 2].p : s.p;
-        if (k[r].dp != 0.0f && std::fabs(K.p - authoredPrev) > c.holdEps)
+        if (r < rf && k[r].dp != 0.0f && std::fabs(K.p - authoredPrev) > c.holdEps)
             report(AnomalyKind::KnotTrimmed, idx, o.t_us, K.p, o.share);
-        if (o.infeasible) report(AnomalyKind::PieceOverCeiling, idx, o.t_us, K.p, o.worst);
+        if (o.infeasible || (r >= rf && (r == rf || ws.built[r] > bar)))
+            report(AnomalyKind::PieceOverCeiling, idx, o.t_us, K.p, std::fmax(o.infeasible ? o.worst : 0.0f, ws.built[r]));
     }
 }
 

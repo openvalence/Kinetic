@@ -42,7 +42,8 @@
 //   ceilings fit and trim the lerped curve. Cost: a mid value solves twice.
 // - The solve order (RFC-106 item 7): every angle first, with every length a
 //   third (authored kept, else the style's start angle; each held to vmax and
-//   its cap, an authored one under railStop to the rail, the origin's live
+//   its cap, a free one to its knot's speed share, an authored one under
+//   railStop to the rail, the origin's live
 //   angle never), then four G2 sweeps (solveStyle). Then per piece in knot order
 //   one length factor on the k grid (ksAt: 1, 0.95, 1.05, ... 0.2, then 1.85
 //   to 2.0, the lower first on a tie), the first legal taken, else the trim
@@ -355,12 +356,15 @@ inline float overCorrected(const Piece& q, float pStart, const Cfg& c, float sto
         return d;
     };
     (void)peak(0.0f); (void)peak(1.0f);
+    if (pv > sv || pa > sa || pj > sj) return 2.0f * stop;   // the end samples already decide a bounded judge
+    // Every search folds all three numerators into the maxima, so each is
+    // checked after every search: the verdict is the same, found sooner.
     int n = rootsOf([&](float u) { return at(u).nA; }, kSegA, r, 16);
     for (int i = 0; i < n; ++i) (void)peak(r[i]);
-    if (pv > sv) return 2.0f * stop;
+    if (pv > sv || pa > sa || pj > sj) return 2.0f * stop;
     n = rootsOf([&](float u) { return at(u).nJ; }, kSegJ, r, 16);
     for (int i = 0; i < n; ++i) (void)peak(r[i]);
-    if (pa > sa) return 2.0f * stop;
+    if (pa > sa || pj > sj) return 2.0f * stop;
     n = rootsOf([&](float u) { float sl; (void)at(u, &sl); return sl; }, kSegS, r, 16);
     for (int i = 0; i < n; ++i) (void)peak(r[i]);
     if (pj > sj) return 2.0f * stop;
@@ -543,6 +547,17 @@ inline bool matchEnds(Piece& q, float a0, float a1, float tol) {
 inline float clampL(float l) { return std::fmin(kLMax, std::fmax(kLMin, l)); }
 inline float clampV(float v, const Cfg& c) { return std::fmax(-c.lim.vmax, std::fmin(c.lim.vmax, v)); }
 inline float capV(const HKnot& m, float v) { return std::fabs(v) <= m.vcap ? v : (v > 0.0f ? m.vcap : -m.vcap); }
+// A free angle held to its knot's speed share (slack[0], the share the piece
+// into it is judged against). Constraint: an angle over that share is a speed
+// no fit of the piece meets, and the trim then ran until the band hold brought
+// the angle under it (a share of 0.954 took a trim from 80% of the chord to
+// 96%, kin-l97f). The share of the piece out of the knot is not applied: with
+// it the property suite went over speed (smoothness 0.25, seed 3905).
+inline float shareV(const HKnot& m, float v, const Cfg& c) {
+    if (!(m.slack[0] < 1.0f)) return v;
+    const float u = c.lim.vmax * m.slack[0];
+    return std::fabs(v) <= u ? v : (v > 0.0f ? u : -u);
+}
 
 // The fastest speed whose legal brake (u^2 / 2A + u A / 2J) stops within the
 // nearer wall's gap from p, times share; the sign of v kept.
@@ -632,7 +647,7 @@ inline void solveStyle(HKnot* k, int n, const Cfg& c, bool withDp, bool smooth) 
         if (m.cls == KnotClass::Through) base = (smooth && n > 3) ? makimaAngle(k, n, i) : pchipAngle(k, i);
         // The first knot's angle under railStop is the live velocity (a
         // re-plan's origin), kept exactly.
-        m.vel = (i == 0 && c.railStop && m.has_v) ? m.v : capV(m, clampV(m.has_v ? m.v : base, c));
+        m.vel = (i == 0 && c.railStop && m.has_v) ? m.v : capV(m, m.has_v ? clampV(m.v, c) : shareV(m, clampV(base, c), c));
         if (i > 0 && c.railStop && m.has_v) m.vel = railBound(m.vel, withDp ? rendered(m) : m.p, c, m.rail);
         m.lIn = m.lOut = kThird;
     }
@@ -652,7 +667,7 @@ inline void solveStyle(HKnot* k, int n, const Cfg& c, bool withDp, bool smooth) 
                 const float AR = cR * (DR - R.vel * R.lIn * TR), BR = -cR * TR * (1.0f - R.lIn);
                 float lo, hi;
                 band(m, lo, hi);
-                m.vel = capV(m, clampV(std::fmin(hi, std::fmax(lo, (AR - AL) / (BL - BR))), c));
+                m.vel = capV(m, shareV(m, clampV(std::fmin(hi, std::fmax(lo, (AR - AL) / (BL - BR))), c), c));
                 K2T_SWEEP(s, i, AL, BL, AR, BR, lo, hi, m.vel);
             } else if (m.cls != KnotClass::Through) {
                 const float XL = 2.0f / (3.0f * TL * TL) * (-DL + m.vel * TL * (1.0f - L.lOut) + L.vel * L.lOut * TL);
@@ -717,7 +732,10 @@ inline float bandHold(float v, float D, float T) {
 
 // The fastest angle at L whose zero-stroke piece to R (R at L's height, at
 // rest) is legal at some length factor: every peak of that piece is linear in
-// the angle. The window gap is the one the angle heads toward.
+// the angle. The window gap is the one the angle heads toward. A factor whose
+// speed, acceleration or jerk bound from its samples so far is no higher than
+// the best already found is left (each bound only falls as the samples go on,
+// so the result is the full scan's).
 // intoFlat: R is a flat knot, so the corner ramp to rest fits in half the span.
 // The end acceleration stays within R's ask (aTarget, aTol) when it has one.
 inline float zeroStrokeMax(const HKnot& L, const HKnot& R, float pL, float dir, const Cfg& c, bool intoFlat) {
@@ -732,13 +750,16 @@ inline float zeroStrokeMax(const HKnot& L, const HKnot& R, float pL, float dir, 
         q.i0 = std::fmin(kLMax, std::fmax(floor, L.lOut * f));
         q.i1 = std::fmin(kLMax, std::fmax(floor, R.lIn * f));
         float pv = 0.0f, pa = 0.0f, pj = 0.0f, px = 0.0f;
-        for (int k = 0; k <= kJudgeN; ++k) {
+        bool beaten = false;
+        for (int k = 0; k <= kJudgeN && !beaten; ++k) {
             const Eval e = evalPiece(q, static_cast<float>(k) / kJudgeN);
             pv = std::fmax(pv, std::fabs(e.v));
             pa = std::fmax(pa, std::fabs(e.a));
             pj = std::fmax(pj, std::fabs(e.j));
             px = std::fmax(px, dir * e.p);
+            beaten = c.lim.vmax * R.slack[0] / pv <= best || c.lim.amax * R.slack[1] / pa <= best || c.lim.jmax * R.slack[2] / pj <= best;
         }
+        if (beaten) continue;
         float s = std::fmin(c.lim.vmax * R.slack[0] / pv, std::fmin(c.lim.amax * R.slack[1] / pa, c.lim.jmax * R.slack[2] / pj));
         if (px > 0.0f) s = std::fmin(s, std::fmax(0.0f, gap) / px);
         if (intoFlat) s = std::fmin(s, c.lim.jmax * R.slack[2] * std::fmax(0.0f, 0.5f * q.T - kTick) / std::fabs(aEndOf(q)));
@@ -915,7 +936,8 @@ inline Fit fitPiece(const HKnot& L, const HKnot& R, float pL, float pR, const Cf
 // Per piece, fit the lengths; when no factor is legal, move the later knot
 // toward the previous knot's rendered position by the least that is legal
 // (bisection, 16 steps); if even the whole move is illegal, take the least-over
-// of 25/50/75/100% and mark it infeasible. Time never moves. A hold after a
+// of 25/50/75/100% and mark it infeasible (a moving origin's piece bisects
+// below its first legal quarter instead). Time never moves. A hold after a
 // trimmed knot moves with it; the last knot never trims. Returns the count of
 // infeasible pieces.
 inline int nudge(HKnot* k, int n, const Cfg& c, bool* capped = nullptr) {
@@ -1004,11 +1026,30 @@ inline int nudge(HKnot* k, int n, const Cfg& c, bool* capped = nullptr) {
                     // partial move can be legal then: without this the property suite's
                     // PieceOverCeiling rose from 48 to 472 (seed 6: speed,
                     // acceleration and the window over).
+                    int ql = 0;
                     for (int q = 1; q <= 4; ++q) {
                         const float d = dir * 0.25f * static_cast<float>(q) * hi;
                         K2T_PHASE(30 + q);
                         const Fit fq = fitAt(R.p + d, f.o);
                         if (fq.o < f.o) { f = fq; dp = d; }
+                        if (fq.legal && !ql) ql = q;
+                    }
+                    // A moving origin's angle is never capped, so its quarter is final:
+                    // the least legal move lies between the first legal quarter and the
+                    // one before it. Constraint: the moving origin only (a quarter the
+                    // render reads legal there built over through the engine's lead and
+                    // no share moved it, kin-vlk3); at a later knot the cap lands a round
+                    // later and this bisection added PieceOverCeiling in the property suite.
+                    if (ql && i == 0 && L.vel != 0.0f) {
+                        float qlo = 0.25f * static_cast<float>(ql - 1) * hi, qhi = 0.25f * static_cast<float>(ql) * hi;
+                        f = fitAt(R.p + dir * qhi, 1.0f + kTol, true);
+                        dp = dir * qhi;
+                        for (int s = 0; s < 16; ++s) {
+                            const float mid = 0.5f * (qlo + qhi);
+                            K2T_PHASE(10 + s);
+                            const Fit fm = fitAt(R.p + dir * mid, 1.0f + kTol, true);
+                            if (fm.legal) { qhi = mid; f = fm; dp = dir * mid; } else { qlo = mid; }
+                        }
                     }
                 }
             }

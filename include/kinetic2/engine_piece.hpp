@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 
 #include "handles.hpp"
 #include "profile.hpp"
@@ -134,15 +135,26 @@ struct Piece {
     // Both end accelerations matched (a0, a1), else the start alone, by the
     // lengths, when the matched piece is no further over a ceiling than the
     // unmatched one; false (the start unmatched) leaves q unchanged.
+    // Constraint: the matched piece is judged by a bounded test that exits at the
+    // first peak over its bound and bypasses the memo; its exit sits 8 float
+    // epsilons above the bound, so the verdict equals the unbounded ratio <= bound
+    // (solver.hpp builtLegal). The unmatched piece is judged only when the matched
+    // one is over the tolerance.
     static bool match(handles::Piece& q, float a0, float a1, const Limits& L, JudgeMemo* m = nullptr) {
         const float tol = L.jmax * kStepS;
         handles::Cfg c; c.lim = L; c.lo = -1e30f; c.hi = 1e30f;
         const handles::Piece keep = q;
-        const float bound = std::fmax(1.0f + handles::kTol, overMemo(m, keep, 0.0f, c));
-        if (handles::matchEnds(q, a0, a1, tol) && overMemo(m, q, 0.0f, c) <= bound) return true;
+        const float bar = 1.0f + handles::kTol, margin = 1.0f + 8.0f * std::numeric_limits<float>::epsilon();
+        float bound = -1.0f;   // max(bar, the unmatched piece's ratio), on first need
+        auto within = [&](const handles::Piece& x) {
+            if (handles::overOf(x, 0.0f, c, bar * margin) <= bar) return true;
+            if (bound < 0.0f) bound = std::fmax(bar, overMemo(m, keep, 0.0f, c));
+            return bound > bar && handles::overOf(x, 0.0f, c, bound * margin) <= bound;
+        };
+        if (handles::matchEnds(q, a0, a1, tol) && within(q)) return true;
         q = keep;
         if (std::fabs(handles::aStartOf(q) - a0) <= tol) return true;
-        if (handles::matchStartLength(q, a0) && overMemo(m, q, 0.0f, c) <= bound) return true;
+        if (handles::matchStartLength(q, a0) && within(q)) return true;
         q = keep;
         return false;
     }
