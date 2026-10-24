@@ -41,6 +41,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 #include "engine_piece.hpp"
 #include "handles.hpp"
@@ -382,6 +383,23 @@ inline float builtOver(const Piece& pc, const handles::Cfg& c, JudgeMemo* m) {
     return w;
 }
 
+// Whether a built piece and its lead ramp are within the legality bar.
+// Constraint: a bounded judge (exits at the first peak over its ceiling) that
+// bypasses the JudgeMemo, which holds unbounded verdicts only. Its exit sits 8
+// float epsilons above the bar: the exit compares a peak against a product, the
+// verdict a division, and at the bar itself the two round apart (51 corpus
+// candidates). Below that margin the ratio is the unbounded one, so the verdict
+// equals builtOver(...) <= bar; emitRun judges the chosen piece unbounded.
+inline bool builtLegal(const Piece& pc, const handles::Cfg& c) {
+    const float bar = 1.0f + handles::kTol;
+    const float stop = bar * (1.0f + 8.0f * std::numeric_limits<float>::epsilon());
+    if (pc.has_lead) {
+        const handles::Over pl = profOver(pc.lead, c);
+        if (std::fmax(std::fmax(pl.v, pl.a), std::fmax(pl.j, pl.x)) > bar) return false;
+    }
+    return handles::overOf(pc.q, pc.p0, c, stop) <= bar;
+}
+
 // The piece emitRun builds from s at s_us (where the piece before it ends)
 // into o: q is the rendered piece into o from q_us, and o carries the
 // render's knot (t_us, p, v, a_in, i0, i1, worst).
@@ -415,7 +433,7 @@ inline Piece buildInto(const handles::Piece& q, uint64_t q_us, const State& s, u
                 const float f = handles::ksAt(idx);
                 const float i0 = handles::clampL(o.i0 * f), i1 = handles::clampL(o.i1 * f);
                 const Piece t = Piece::bezier(s_us, s, o.t_us, State{o.p, o.v, o.a_in}, i0, i1, c.lim, false, keep != 0, m);
-                if (builtOver(t, c, m) <= 1.0f + handles::kTol) { o.i0 = i0; o.i1 = i1; o.keep_lengths = keep != 0; in = t; found = true; }
+                if (builtLegal(t, c)) { o.i0 = i0; o.i1 = i1; o.keep_lengths = keep != 0; in = t; found = true; }
             }
     }
     return in;

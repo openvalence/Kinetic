@@ -355,6 +355,7 @@ inline float overCorrected(const Piece& q, float pStart, const Cfg& c, float sto
         return d;
     };
     (void)peak(0.0f); (void)peak(1.0f);
+    if (pv > sv || pa > sa || pj > sj) return 2.0f * stop;   // the end samples already decide a bounded judge
     int n = rootsOf([&](float u) { return at(u).nA; }, kSegA, r, 16);
     for (int i = 0; i < n; ++i) (void)peak(r[i]);
     if (pv > sv) return 2.0f * stop;
