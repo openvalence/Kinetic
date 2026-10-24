@@ -604,8 +604,11 @@ inline constexpr int   kSlackCap   = 16;
 // share near zero ranked the least-over fit by a ceiling no piece can meet.
 inline constexpr float kSlackFloor = 0.25f;
 // A tightening that did not cut its excess lowers the share at least this
-// much the next time; one that left the excess bit for bit where it was (the
-// share does not reach it) takes kSlackFloor at once.
+// much the next time, and once the share is below it, by the share itself
+// (0.9, 0.81, 0.66, 0.43: an excess the share cannot reach, such as a corner ramp
+// on an infeasible piece, meets the floor in a few passes, not 27 at 0.95);
+// one that left the excess bit for bit where it was (the share does not
+// reach it) takes kSlackFloor at once. Measured basis: kin-f0yr.
 inline constexpr float kSlackStep  = 0.95f;
 // until_us: a successor is expected until then (Engine::expect; 0 none). The
 // newest knot, free and not a sample, then renders through toward a
@@ -678,8 +681,12 @@ inline void renderRun(const State& s, uint64_t s_us, const Knot* kn, size_t cnt,
                 const float s = std::fmin(k[r].slack[x], std::fmax(own[x], 0.5f * k[r].slack[x]));
                 float t = s * (1.0f - 0.5f * handles::kTol) / w;
                 // Stalled (the last tightening did not cut the excess): at
-                // least kSlackStep, so a share no fit answers reaches its floor.
-                if (!(w < ws.last[r][x] * (1.0f - 0.5f * handles::kTol))) t = std::fmin(t, kSlackStep * k[r].slack[x]);
+                // least kSlackStep, squared below it, so a share no fit
+                // answers reaches its floor. Constraint: never the floor on a
+                // hair alone (an ask that stalls once and answers the next
+                // step went infeasible at the floor, j up to 7.6, kin-f0yr).
+                if (!(w < ws.last[r][x] * (1.0f - 0.5f * handles::kTol)))
+                    t = std::fmin(t, std::fmin(kSlackStep, k[r].slack[x]) * k[r].slack[x]);
                 if (w == ws.last[r][x]) t = kSlackFloor;
                 t = std::fmax(kSlackFloor, t);
                 if (t < k[r].slack[x]) {
