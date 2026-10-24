@@ -42,7 +42,8 @@
 //   ceilings fit and trim the lerped curve. Cost: a mid value solves twice.
 // - The solve order (RFC-106 item 7): every angle first, with every length a
 //   third (authored kept, else the style's start angle; each held to vmax and
-//   its cap, an authored one under railStop to the rail, the origin's live
+//   its cap, a free one to its knot's speed share, an authored one under
+//   railStop to the rail, the origin's live
 //   angle never), then four G2 sweeps (solveStyle). Then per piece in knot order
 //   one length factor on the k grid (ksAt: 1, 0.95, 1.05, ... 0.2, then 1.85
 //   to 2.0, the lower first on a tie), the first legal taken, else the trim
@@ -544,6 +545,17 @@ inline bool matchEnds(Piece& q, float a0, float a1, float tol) {
 inline float clampL(float l) { return std::fmin(kLMax, std::fmax(kLMin, l)); }
 inline float clampV(float v, const Cfg& c) { return std::fmax(-c.lim.vmax, std::fmin(c.lim.vmax, v)); }
 inline float capV(const HKnot& m, float v) { return std::fabs(v) <= m.vcap ? v : (v > 0.0f ? m.vcap : -m.vcap); }
+// A free angle held to its knot's speed share (slack[0], the share the piece
+// into it is judged against). Constraint: an angle over that share is a speed
+// no fit of the piece meets, and the trim then ran until the band hold brought
+// the angle under it (a share of 0.954 took a trim from 80% of the chord to
+// 96%, kin-l97f). The share of the piece out of the knot is not applied: with
+// it the property suite went over speed (smoothness 0.25, seed 3905).
+inline float shareV(const HKnot& m, float v, const Cfg& c) {
+    if (!(m.slack[0] < 1.0f)) return v;
+    const float u = c.lim.vmax * m.slack[0];
+    return std::fabs(v) <= u ? v : (v > 0.0f ? u : -u);
+}
 
 // The fastest speed whose legal brake (u^2 / 2A + u A / 2J) stops within the
 // nearer wall's gap from p, times share; the sign of v kept.
@@ -633,7 +645,7 @@ inline void solveStyle(HKnot* k, int n, const Cfg& c, bool withDp, bool smooth) 
         if (m.cls == KnotClass::Through) base = (smooth && n > 3) ? makimaAngle(k, n, i) : pchipAngle(k, i);
         // The first knot's angle under railStop is the live velocity (a
         // re-plan's origin), kept exactly.
-        m.vel = (i == 0 && c.railStop && m.has_v) ? m.v : capV(m, clampV(m.has_v ? m.v : base, c));
+        m.vel = (i == 0 && c.railStop && m.has_v) ? m.v : capV(m, m.has_v ? clampV(m.v, c) : shareV(m, clampV(base, c), c));
         if (i > 0 && c.railStop && m.has_v) m.vel = railBound(m.vel, withDp ? rendered(m) : m.p, c, m.rail);
         m.lIn = m.lOut = kThird;
     }
@@ -653,7 +665,7 @@ inline void solveStyle(HKnot* k, int n, const Cfg& c, bool withDp, bool smooth) 
                 const float AR = cR * (DR - R.vel * R.lIn * TR), BR = -cR * TR * (1.0f - R.lIn);
                 float lo, hi;
                 band(m, lo, hi);
-                m.vel = capV(m, clampV(std::fmin(hi, std::fmax(lo, (AR - AL) / (BL - BR))), c));
+                m.vel = capV(m, shareV(m, clampV(std::fmin(hi, std::fmax(lo, (AR - AL) / (BL - BR))), c), c));
                 K2T_SWEEP(s, i, AL, BL, AR, BR, lo, hi, m.vel);
             } else if (m.cls != KnotClass::Through) {
                 const float XL = 2.0f / (3.0f * TL * TL) * (-DL + m.vel * TL * (1.0f - L.lOut) + L.vel * L.lOut * TL);
