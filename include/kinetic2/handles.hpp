@@ -916,7 +916,8 @@ inline Fit fitPiece(const HKnot& L, const HKnot& R, float pL, float pR, const Cf
 // Per piece, fit the lengths; when no factor is legal, move the later knot
 // toward the previous knot's rendered position by the least that is legal
 // (bisection, 16 steps); if even the whole move is illegal, take the least-over
-// of 25/50/75/100% and mark it infeasible. Time never moves. A hold after a
+// of 25/50/75/100% and mark it infeasible (a moving origin's piece bisects
+// below its first legal quarter instead). Time never moves. A hold after a
 // trimmed knot moves with it; the last knot never trims. Returns the count of
 // infeasible pieces.
 inline int nudge(HKnot* k, int n, const Cfg& c, bool* capped = nullptr) {
@@ -1005,11 +1006,30 @@ inline int nudge(HKnot* k, int n, const Cfg& c, bool* capped = nullptr) {
                     // partial move can be legal then: without this the property suite's
                     // PieceOverCeiling rose from 48 to 472 (seed 6: speed,
                     // acceleration and the window over).
+                    int ql = 0;
                     for (int q = 1; q <= 4; ++q) {
                         const float d = dir * 0.25f * static_cast<float>(q) * hi;
                         K2T_PHASE(30 + q);
                         const Fit fq = fitAt(R.p + d, f.o);
                         if (fq.o < f.o) { f = fq; dp = d; }
+                        if (fq.legal && !ql) ql = q;
+                    }
+                    // A moving origin's angle is never capped, so its quarter is final:
+                    // the least legal move lies between the first legal quarter and the
+                    // one before it. Constraint: the moving origin only (a quarter the
+                    // render reads legal there built over through the engine's lead and
+                    // no share moved it, kin-vlk3); at a later knot the cap lands a round
+                    // later and this bisection added PieceOverCeiling in the property suite.
+                    if (ql && i == 0 && L.vel != 0.0f) {
+                        float qlo = 0.25f * static_cast<float>(ql - 1) * hi, qhi = 0.25f * static_cast<float>(ql) * hi;
+                        f = fitAt(R.p + dir * qhi, 1.0f + kTol, true);
+                        dp = dir * qhi;
+                        for (int s = 0; s < 16; ++s) {
+                            const float mid = 0.5f * (qlo + qhi);
+                            K2T_PHASE(10 + s);
+                            const Fit fm = fitAt(R.p + dir * mid, 1.0f + kTol, true);
+                            if (fm.legal) { qhi = mid; f = fm; dp = dir * mid; } else { qlo = mid; }
+                        }
                     }
                 }
             }

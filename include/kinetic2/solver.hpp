@@ -105,6 +105,9 @@ struct Workspace {
     // tightening (the passes before this one) and the worst one this pass.
     float          last[kWindowKnots + 2][3];
     float          ask[kWindowKnots + 2][3];
+    // The share each was asked under (the render's, before this pass tightens).
+    float          lastSl[kWindowKnots + 2][3];
+    float          askSl[kWindowKnots + 2][3];
     Piece          pc[kWindowKnots + 2];     // each knot's built piece this pass (emitRun), the pass loop's
     JudgeMemo      memo;   // kept across solves: its key holds every input
 };
@@ -673,13 +676,14 @@ inline void renderRun(const State& s, uint64_t s_us, const Knot* kn, size_t cnt,
         // Speed and acceleration tighten from what the render itself reads of
         // the piece (a lead ramp can put the built piece over while the
         // render is well inside), by at most half per pass.
-        // seed: o is r's own piece or corner ramp. resid: the ceilings (bit x)
+        // seed: o is r's own piece or corner ramp. lead: o is the origin's built
+        // piece on a lead ramp. resid: the ceilings (bit x)
         // whose excess no share answers once it stalls (kin-5g6c). An excess
         // of the piece into the first knot no greater than the origin's own
         // (its speed or acceleration over a ceiling) is the origin's: never
         // asked (kin-5g6c).
         const float origin[3] = {std::fabs(s.v) / c.lim.vmax, std::fabs(s.a) / c.lim.amax, 0.0f};
-        auto tighten = [&](int r, const handles::Over& o, bool seed = false, unsigned resid = 0) {
+        auto tighten = [&](int r, const handles::Over& o, bool seed = false, unsigned resid = 0, bool lead = false) {
             if (r >= m) return;
             handles::Over rp;
             overMemo(&ws.memo, handles::pieceOf(k, r - 1), handles::rendered(k[r - 1]), c, &rp);
@@ -690,6 +694,7 @@ inline void renderRun(const State& s, uint64_t s_us, const Knot* kn, size_t cnt,
                 if (r == 1 && w <= origin[x] * (1.0f + 0.5f * handles::kTol)) continue;
                 const bool stalled = !(w < ws.last[r][x] * (1.0f - 0.5f * handles::kTol));
                 if ((resid >> x & 1u) && stalled) continue;
+                if (ws.ask[r][x] == 0.0f) ws.askSl[r][x] = k[r].slack[x];
                 ws.ask[r][x] = std::fmax(ws.ask[r][x], w);
                 const float s = std::fmin(k[r].slack[x], std::fmax(own[x], 0.5f * k[r].slack[x]));
                 float t = s * (1.0f - 0.5f * handles::kTol) / w;
@@ -700,6 +705,16 @@ inline void renderRun(const State& s, uint64_t s_us, const Knot* kn, size_t cnt,
                 // step went infeasible at the floor, j up to 7.6, kin-f0yr).
                 if (stalled)
                     t = std::fmin(t, std::fmin(kSlackStep, k[r].slack[x]) * k[r].slack[x]);
+                // lead: the origin's built piece starts on a lead ramp, which takes a
+                // fixed part of its span, so its excess answers the share less than in
+                // proportion. The last two asks give e, the share of the cut asked
+                // that the excess answered, and this cut is the one needed over e.
+                // Constraints: that piece only (for every ask it ended cascades on new
+                // reports, kin-vlk3); + - * / only, so every target rounds it alike.
+                else if (lead && ws.last[r][x] < INFINITY && ws.lastSl[r][x] > k[r].slack[x]) {
+                    const float e = (1.0f - w / ws.last[r][x]) / (1.0f - k[r].slack[x] / ws.lastSl[r][x]);
+                    if (e >= 0.5f && e < 1.0f) t = std::fmin(t, k[r].slack[x] * (1.0f - (1.0f - (1.0f - 0.5f * handles::kTol) / w) / e));
+                }
                 if (w == ws.last[r][x]) t = kSlackFloor;
                 t = std::fmax(kSlackFloor, t);
                 if (t < k[r].slack[x]) {
@@ -756,7 +771,7 @@ inline void renderRun(const State& s, uint64_t s_us, const Knot* kn, size_t cnt,
                 built[r] = std::fmax(w, step_ratio);
                 over = over || std::fmax(po.v, std::fmax(po.a, po.x)) > 1.0f + handles::kTol;
                 po.j = std::fmax(po.j, step_ratio);
-                if (!o.infeasible) tighten(r, po, true);
+                if (!o.infeasible) tighten(r, po, true, 0, pc.has_lead && r == 1);
             }
             if (o.corner) {
                 const handles::Over pr = profOver(o.ramp, c);
@@ -804,7 +819,7 @@ inline void renderRun(const State& s, uint64_t s_us, const Knot* kn, size_t cnt,
         K2T_PASS_END(k, built, me, again, over);
         for (int r = 0; r < m; ++r)
             for (int x = 0; x < 3; ++x)
-                if (ws.ask[r][x] > 0.0f) { ws.last[r][x] = ws.ask[r][x]; ws.ask[r][x] = 0.0f; }
+                if (ws.ask[r][x] > 0.0f) { ws.last[r][x] = ws.ask[r][x]; ws.lastSl[r][x] = ws.askSl[r][x]; ws.ask[r][x] = 0.0f; }
         if (!again || final) {
             if (over && !rescue) { rescue = true; continue; }
             capped = final && again;
