@@ -95,14 +95,16 @@ struct Config {
     // The farthest a knot moves toward its predecessor to fit the ceilings,
     // share of the window span. Below 1 a piece no trim within it makes legal
     // renders over a ceiling, reported PieceOverCeiling, the newest knot's
-    // included. 0 turns trims off.
+    // included. 0 turns trims off. At 1 no piece renders over speed,
+    // acceleration or the window (solver.hpp passKnot, kin-traw).
+    // Constraint: below 1 the solver is not SAFE for every input; an operator
+    // ruling on the knob is owed (kin-traw).
     float    trim_max       = 1.0f;
     // Before the render, knots no motion under the ceilings reaches move to
     // the farthest it does (conditioner.hpp), reported KnotTrimmed with the
     // share of the authored chord kept; the render trims only what is left.
     // Runs the ceilings reach are untouched. Off: the render's trims alone.
-    // Off by default until the solver passes the garbage-stream and nudge
-    // gates (kin-traw, kin-2slb).
+    // Off by default until the solver passes the nudge gate (kin-2slb).
     bool     condition      = KINETIC2_CONDITION;
     // A knot arriving while the axis moves re-plans from the state this far
     // ahead of now; the curve up to there is committed. Long enough that the

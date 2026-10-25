@@ -11,6 +11,9 @@
 //   whole trim is legal for speed, acceleration and the window; a G1 knot
 //   whose corner ramp has no room keeps a jerk step, rendered and reported
 //   PieceOverCeiling with its worst ratio (operator ruling owed, kin-y6e).
+//   A knot whose fitted piece is still over speed, acceleration or the
+//   window is passed at its time wherever the fastest legal move toward it
+//   is (passKnot), and the knots after it render from there (kin-traw).
 //   Only a HARD knot (a live jog, or the tail of a run the pass cap stopped)
 //   may land after its time, at the end of Profile::point.
 // - Every position a knot asks is held to the window 0..1 first.
@@ -105,6 +108,7 @@ struct Workspace {
     handles::HKnot k[kWindowKnots + 2];
     uint64_t       t_us[kWindowKnots + 2];   // each knot's time, one tick past the one before
     float          built[kWindowKnots + 2];  // each built piece's worst ratio on the 1 ms grid
+    float          vax[kWindowKnots + 2];    // the same over speed, acceleration and the window alone
     // Per knot and ceiling (v, a, j): the ratio that asked its last
     // tightening (the passes before this one) and the worst one this pass.
     float          last[kWindowKnots + 2][3];
@@ -145,6 +149,30 @@ inline bool hardKnot(const State& s, uint64_t s_us, const Knot& K, const handles
     o.knot_p = K.p; o.hard = true; o.ramp = pr; o.worst = ratio;
     o.infeasible = !(ratio <= 1.0001f);
     return true;
+}
+
+// Whether the fastest stop from s keeps inside the ceilings and the window:
+// then every profile from s (a brake, Profile::point, a chase) does.
+inline bool stoppable(const State& s, const handles::Cfg& c) {
+    return Profile::inside(s, c.lim) && Profile::brake(s, 0, c.lim).worstRatio(c.lim, c.lo, c.hi) <= 1.0f + handles::kTol;
+}
+
+// A knot no fitted piece from s reaches inside speed, acceleration and the
+// window: the fastest legal move from s toward it (Profile::point, at rest on
+// it no earlier than t_us), passed at t_us wherever that move is. On time,
+// legal from a stoppable s, the knot trimmed to where it is passed (kin-traw).
+inline void passKnot(const State& s, uint64_t s_us, const Knot& K, uint64_t t_us, const handles::Cfg& c, Solved& o) {
+    Profile pr = Profile::point(s, K.p, s_us, c.lim, float(t_us - s_us) * 1e-6f);
+    if (pr.n < 0) pr = Profile::brake(s, s_us, c.lim);
+    const State x = pr.at(t_us);
+    o = Solved{};
+    o.base_us = K.t_us;
+    o.t_us = t_us;
+    o.p = std::fabs(x.p - K.p) <= 1e-5f && x.v == 0.0f && x.a == 0.0f ? K.p : x.p;
+    o.v = x.v; o.a = x.a;
+    o.knot_p = o.p; o.hard = true; o.ramp = pr;
+    o.worst = pr.worstRatio(c.lim, c.lo, c.hi);
+    o.infeasible = !(o.worst <= 1.0001f);
 }
 
 // ---- the piece the engine renders --------------------------------------------
@@ -633,7 +661,7 @@ inline constexpr float kSlackStep  = 0.95f;
 // knot slower than chord speed. The successor is never emitted; with none
 // arriving, the engine brakes from the knot.
 template <typename Report>
-inline void renderRun(const State& s, uint64_t s_us, const Knot* kn, size_t cnt, const handles::Cfg& c,
+inline size_t renderRun(const State& s, uint64_t s_us, const Knot* kn, size_t cnt, const handles::Cfg& c,
                       Solved* out, size_t base, Report& report, Workspace& ws, uint64_t until_us = 0) {
     K2_STAT(knots, cnt);
     handles::HKnot* k = ws.k;
@@ -666,12 +694,25 @@ inline void renderRun(const State& s, uint64_t s_us, const Knot* kn, size_t cnt,
     for (int r = 0; r < m; ++r)
         for (int x = 0; x < 3; ++x) { ws.last[r][x] = INFINITY; ws.ask[r][x] = 0.0f; }
     K2T_RUN(k, te, m, me, base);
-    bool capped = false, rescue = false;
+    bool capped = false, rescue = false, early = false;
+    // Config::trim_max under 1 bounds every trim and keeps its pieces over a
+    // ceiling, reported: passKnot, which trims without bound, stands aside.
+    const bool net = c.trim >= c.hi - c.lo;
     for (int pass = 0;; ++pass) {
         K2_STAT(judges, 1);
         K2T_PASS(pass, rescue);
         handles::render(k, m, c);
         emitRun(k, te, m, me, kn, s, c, out, ws, rescue);
+        // The piece from the run's start no trim makes legal over speed,
+        // acceleration or the window in the first pass is passKnot's at once:
+        // its start is fixed, and the passes that move its knot's angle took
+        // four to twelve on the corpus's worst windows and kept less stroke
+        // than passKnot does (kin-traw).
+        if (pass == 0 && net && out[0].infeasible) {
+            handles::Over p1;
+            overMemo(&ws.memo, handles::pieceOf(k, 0), handles::rendered(k[0]), c, &p1);
+            if (std::fmax(p1.v, std::fmax(p1.a, p1.x)) > 1.0f + handles::kTol) { early = true; break; }
+        }
         const bool final = pass >= kSlackCap;
         bool again = false;   // final: a piece still asks (the cap stopped the run)
         bool over = false;    // a built piece or ramp over speed, acceleration or the window
@@ -743,6 +784,7 @@ inline void renderRun(const State& s, uint64_t s_us, const Knot* kn, size_t cnt,
             const Solved& o = out[r - 1];
             const Piece& pc = ws.pc[r];
             built[r] = 0.0f;
+            ws.vax[r] = 0.0f;
             float step_ratio = 0.0f;
             if (pc.T > 0.0f && !o.hard) {
                 // What the 1 ms grid reads of what the engine builds: the
@@ -774,13 +816,15 @@ inline void renderRun(const State& s, uint64_t s_us, const Knot* kn, size_t cnt,
                     if (da1 > c.lim.jmax * kStepS) step_ratio = std::fmax(step_ratio, da1 / j1ms + jj / c.lim.jmax);
                 }
                 built[r] = std::fmax(w, step_ratio);
-                over = over || std::fmax(po.v, std::fmax(po.a, po.x)) > 1.0f + handles::kTol;
+                ws.vax[r] = std::fmax(po.v, std::fmax(po.a, po.x));
+                over = over || ws.vax[r] > 1.0f + handles::kTol;
                 po.j = std::fmax(po.j, step_ratio);
                 if (!o.infeasible) tighten(r, po, true, 0, pc.has_lead && r == 1);
             }
             if (o.corner) {
                 const handles::Over pr = profOver(o.ramp, c);
-                over = over || std::fmax(pr.v, std::fmax(pr.a, pr.x)) > 1.0f + handles::kTol;
+                ws.vax[r] = std::fmax(ws.vax[r], std::fmax(pr.v, std::fmax(pr.a, pr.x)));
+                over = over || ws.vax[r] > 1.0f + handles::kTol;
                 built[r] = std::fmax(built[r], std::fmax(std::fmax(pr.v, pr.a), std::fmax(pr.j, pr.x)));
                 // Constraint: the ramp's start is the head's end, on the piece into
                 // r; when that piece is infeasible, an excess at the start (not
@@ -807,6 +851,7 @@ inline void renderRun(const State& s, uint64_t s_us, const Knot* kn, size_t cnt,
                 const float wb = br.worstRatio(c.lim, -1e30f, 1e30f);
                 const bool out_of = e.p < c.lo - 1e-6f || e.p > c.hi + 1e-6f;
                 built[r] = std::fmax(built[r], out_of ? 1.0f + (run - gap) / (c.hi - c.lo) : wb);
+                ws.vax[r] = std::fmax(ws.vax[r], out_of ? 1.0f + (run - gap) / (c.hi - c.lo) : wb);
                 if (final && (out_of || wb > 1.0f + handles::kTol)) again = true;
                 else if (out_of || wb > 1.0f + handles::kTol) {
                     if (kn[r - 1].has_v) k[r].rail *= out_of ? 0.95f * gap / run : 0.95f;
@@ -834,9 +879,9 @@ inline void renderRun(const State& s, uint64_t s_us, const Knot* kn, size_t cnt,
         }
     }
     if (capped) K2_STAT(capped, 1);
-    // Over a ceiling as built after the last pass: rendered at its least-over
-    // trim and reported (kin-y6e rule 5); after the cap, every piece still
-    // asking to tighten.
+    // Over the jerk ceiling alone as built after the last pass: rendered at its
+    // least-over trim and reported (kin-y6e rule 5); after the cap, every
+    // piece still asking to tighten.
     const float bar = 1.0f + (capped ? 0.5f : 1.0f) * handles::kTol;
     // Constraint: a run the cap stops never renders a piece it left asking.
     // From the first such knot (rf) on, every knot is a HARD point move from
@@ -844,34 +889,54 @@ inline void renderRun(const State& s, uint64_t s_us, const Knot* kn, size_t cnt,
     // ceilings and the window from any state that can stop there, at its time
     // or the move's end); rf steps back while the move from its state cannot.
     // Reported PieceOverCeiling with the ratio its piece asked (kin-pfbw).
-    int rf = me;
-    for (int r = 1; capped && r < me; ++r)
-        if (ws.built[r] > bar) { rf = r; break; }
+    // Constraint: no run renders a piece over speed, acceleration or the
+    // window (kin-traw). Its first such knot (rf, back while the state before
+    // it is not stoppable) is passKnot's, and the caller renders the knots
+    // after it from there: the return is the count of knots this run solved.
+    int rf = early ? 1 : me;
+    for (int r = 1; !early && r < me; ++r)
+        if (capped ? ws.built[r] > bar : net && ws.vax[r] > 1.0f + handles::kTol) { rf = r; break; }
     for (; rf > 1 && rf < me; --rf) {
-        Solved h;
         const Solved& p = out[rf - 2];
-        if (!hardKnot(State{p.p, p.v, p.a}, p.t_us, kn[rf - 1], c, h) || !h.infeasible) break;
+        const State ps{p.p, p.v, p.a};
+        Solved h;
+        if (!capped ? stoppable(ps, c) : !hardKnot(ps, p.t_us, kn[rf - 1], c, h) || !h.infeasible) break;
     }
     for (int r = 1; r < rf; ++r) {
         Solved& o = out[r - 1];
         if (ws.built[r] > bar) { o.infeasible = true; o.worst = std::fmax(o.worst, ws.built[r]); }
     }
-    for (int r = rf; r < me; ++r) {
+    const bool passed = !capped && rf < me;
+    for (int r = rf; r < (passed ? rf + 1 : me); ++r) {
         const Solved* p = r > 1 ? &out[r - 2] : nullptr;
-        (void)hardKnot(p ? State{p->p, p->v, p->a} : s, p ? p->t_us : s_us, kn[r - 1], c, out[r - 1]);
+        const State ps = p ? State{p->p, p->v, p->a} : s;
+        const uint64_t ps_us = p ? p->t_us : s_us;
+        if (passed) passKnot(ps, ps_us, kn[r - 1], te[r] > ps_us + kMinSpanUs ? te[r] : ps_us + kMinSpanUs, c, out[r - 1]);
+        else (void)hardKnot(ps, ps_us, kn[r - 1], c, out[r - 1]);
     }
-    K2T_RUN_END(out, me);
-    for (int r = 1; r < me; ++r) {
+    const int done = passed ? rf : me - 1;
+    K2T_RUN_END(out, done + 1);
+    for (int r = 1; r <= done; ++r) {
         const Knot& K = kn[r - 1];
         const Solved& o = out[r - 1];
         const size_t idx = base + size_t(r - 1);
         if (o.clamped) report(AnomalyKind::EndVelClamped, idx, o.t_us, K.p, o.v);
         const float authoredPrev = r > 1 ? kn[r - 2].p : s.p;
+        if (passed && r == rf) {
+            const float prev = r > 1 ? out[r - 2].knot_p : s.p;
+            const float chord = std::fabs(K.p - prev), miss = std::fabs(o.knot_p - K.p);
+            out[r - 1].share = miss == 0.0f ? 1.0f : chord > c.holdEps ? std::fmax(0.0f, 1.0f - miss / chord) : 0.0f;
+            if (out[r - 1].share < 1.0f && std::fabs(K.p - authoredPrev) > c.holdEps)
+                report(AnomalyKind::KnotTrimmed, idx, o.t_us, K.p, o.share);
+            if (o.infeasible) report(AnomalyKind::PieceOverCeiling, idx, o.t_us, K.p, o.worst);
+            continue;
+        }
         if (r < rf && k[r].dp != 0.0f && std::fabs(K.p - authoredPrev) > c.holdEps)
             report(AnomalyKind::KnotTrimmed, idx, o.t_us, K.p, o.share);
         if (o.infeasible || (r >= rf && (r == rf || ws.built[r] > bar)))
             report(AnomalyKind::PieceOverCeiling, idx, o.t_us, K.p, std::fmax(o.infeasible ? o.worst : 0.0f, ws.built[r]));
     }
+    return size_t(done);
 }
 
 // ---- CHASE: samples ------------------------------------------------------------
@@ -1041,10 +1106,10 @@ inline size_t solveWindow(const State& origin, uint64_t origin_us, const Knot* k
                 if (!(k == AnomalyKind::KnotTrimmed && moved(idx))) report(k, idx, t, knots[idx].p, d);
             };
             const State from = s;
-            renderRun(s, s_us, kc, j - i, c, out + i, i, rep, ws, j == n ? until_us : 0);
+            j = i + renderRun(s, s_us, kc, j - i, c, out + i, i, rep, ws, j == n ? until_us : 0);
             for (size_t r = i; r < j; ++r) if (moved(r)) shareOf(r, i, from);
         } else {
-            renderRun(s, s_us, knots + i, j - i, c, out + i, i, report, ws, j == n ? until_us : 0);
+            j = i + renderRun(s, s_us, knots + i, j - i, c, out + i, i, report, ws, j == n ? until_us : 0);
         }
         s = State{out[j - 1].p, out[j - 1].v, out[j - 1].a};
         s_us = out[j - 1].t_us;

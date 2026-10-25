@@ -2600,6 +2600,8 @@ TEST_CASE("a hold microseconds after a moving knot: its junction stays inside th
     // ramp and ran the plan to 2.96 windows.
     // As Nucleus's arbiter rig met it: the hold and its successor arrive in
     // the later half of the piece into the moving knot, committed through then.
+    // The hold is passed by the fastest legal move toward it (passKnot,
+    // kin-traw): nothing renders over a ceiling, so nothing is reported over.
     Config cfg; cfg.limits = kFactory;
     Engine<> e(cfg, 0.2f);
     REQUIRE(e.submit(knotAt(150 * kMs, 0.55f, true, 1.946f), 0));
@@ -2613,14 +2615,14 @@ TEST_CASE("a hold microseconds after a moving knot: its junction stays inside th
         CHECK(std::fabs(o.a) <= kFactory.amax * (1.0f + handles::kTol));
     }
     const auto an = drain(e);
-    CHECK(countKind(an, AnomalyKind::PieceOverCeiling) >= 1);   // the hold is reported
+    CHECK(countKind(an, AnomalyKind::PieceOverCeiling) == 0);
     for (const State& x : sweep(e, 81 * kMs, 700 * kMs)) s.push_back(x);
     const Peaks pk = peaksOf(s);
     MESSAGE("peak p " << pk.hi << ", peak v " << pk.v);
     CHECK(pk.hi <= 0.9f + 2e-3f);
     CHECK(pk.lo >= 0.2f - 1e-3f);
-    // Speed past the ceiling is the 1 ms hold alone, never a windup after it.
-    CHECK(pk.v <= kFactory.vmax);
+    CHECK(pk.v <= kFactory.vmax * 1.001f);
+    CHECK(pk.a <= kFactory.amax * 1.001f);
 }
 
 TEST_CASE("a starvation brake and a HARD move start from an acceleration inside amax (kin-554)") {
@@ -3001,10 +3003,7 @@ TEST_CASE("garbage knot streams stay inside every ceiling and the window, condit
         if (bad || out) MESSAGE("seed " << seed << (cfg.condition ? " conditioned" : "") << ": peaks v " << pk.v / cfg.limits.vmax << " a " << pk.a / cfg.limits.amax << " of the ceilings, range " << pk.lo << ".." << pk.hi << " of " << lo << ".." << hi);
     }
     MESSAGE(runs << " runs: " << refused << " knots refused, " << trimmed << " trimmed, " << over << " PieceOverCeiling; worst call " << worstMs << " ms");
-    // Constraint: a fitted piece the passes leave over speed or acceleration
-    // still renders, reported (kin-traw, owed): 65 of the 480 runs as of
-    // 2026-10-24, every one with the conditioner off.
-    CHECK(violations <= 65);
+    CHECK(violations == 0);
     CHECK(outside == 0);
     CHECK(trimmed > 0);
     CHECK(worstMs < 2000.0);
