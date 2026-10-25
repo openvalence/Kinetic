@@ -71,6 +71,8 @@ public:
         state(a.seg);
         piece(a.piece);
         piece(a.committed);
+        a.win_lo = std::fmin(0.0f, a.origin.p);
+        a.win_hi = std::fmax(1.0f, a.origin.p);
         a.replan_open = false;   // its undo restores a curve of the old frame
         if (a.tl.empty()) return;
         a.solved_valid = false;
@@ -126,6 +128,11 @@ public:
         }
         if (a.explicit_brake && now_us >= a.origin_us) a.explicit_brake = false;
         if (a.tl.full()) return refuse(k, now_us, kDetailTimelineFull);
+        // Constraint: refused before the horizon commit below. Committed for a
+        // knot the timeline then refused, the origin moved without a solve and
+        // the next piece was built from a state its knot was not solved from,
+        // up to 1.9 amax (kin-traw).
+        if (!a.tl.empty() && k.t_us <= a.tl.newest().t_us) return refuse(k, now_us, kDetailPast);
         // An axis at rest has been holding since its origin: the first piece
         // starts now, not when the hold began. A brake in flight keeps its end.
         if (a.tl.empty() && a.origin_us < now_us) boundary(a, a.origin, now_us);
@@ -418,6 +425,12 @@ private:
         // window last changed (a solve reads the expectation as of then).
         uint64_t expect_us = 0;
         uint64_t dirty_us = 0;
+        // The window the solve judges: 0..1 and the position the axis was
+        // reset or reframed outside it, shrunk toward 0..1 as the origin
+        // returns, never grown after it. Grown to every origin, a piece's
+        // window tolerance compounded across re-plans and an axis reset at
+        // 1.31 crept out past it (kin-traw).
+        float    win_lo = 0.0f, win_hi = 1.0f;
     };
 
     // The origin moves to a segment boundary: the segment in flight starts there.
@@ -430,6 +443,8 @@ private:
         Axis& a = _ax[ax];
         a.tl.clear();
         boundary(a, State{p, 0.0f, 0.0f}, now_us);
+        a.win_lo = std::fmin(0.0f, p);
+        a.win_hi = std::fmax(1.0f, p);
         a.n_sol = 0;
         a.solved_valid = true;
         a.piece = Piece::hold(p, now_us);
@@ -483,8 +498,11 @@ private:
         const float held = changed && a.has_committed && !a.explicit_brake ? committedOver(a) : 0.0f;
         if (undoable) keepReports(a);
         const Limits cap{L.vmax, std::fmax(L.amax, a.plan.amax), std::fmax(L.jmax, a.plan.jmax)};
+        a.win_lo = std::fmax(a.win_lo, std::fmin(0.0f, a.origin.p));
+        a.win_hi = std::fmin(a.win_hi, std::fmax(1.0f, a.origin.p));
+        const float win[2] = {a.win_lo, a.win_hi};
         solveWindow(a.origin, a.origin_us, tmp, n, _cfg, a.sol, report, a.ws, a.expect_us > a.dirty_us ? a.expect_us : 0,
-                    &cap);
+                    &cap, win);
         if (!(n && a.sol[0].hard && a.sol[0].infeasible)) a.plan = L;
         a.n_sol = n;
         a.solved_valid = true;
@@ -494,7 +512,7 @@ private:
         // 90 ms, its reports erased (kin-h1ii). Under ceilings changed since
         // it was planned, any other piece kept over them is reported.
         const bool undo = undoable && a.sol[0].infeasible && !a.sol[0].hard;
-        const float kept = undo && changed ? overNow(a.replan_piece, a.origin) : 0.0f;
+        const float kept = undo && changed ? overNow(a.replan_piece, a) : 0.0f;
         if (undo) {
             // The successor came too late to re-solve its predecessor inside
             // the ceilings: the piece in flight is kept through that knot.
@@ -537,12 +555,12 @@ private:
         }
     }
 
-    // A piece's worst ratio under the current ceilings and window (from origin o).
-    float overNow(const Piece& pc, const State& o) const {
+    // A piece's worst ratio under the current ceilings and the axis's window.
+    float overNow(const Piece& pc, const Axis& a) const {
         handles::Cfg c;
         c.lim = _cfg.limits;
-        c.lo = std::fmin(0.0f, o.p);
-        c.hi = std::fmax(1.0f, o.p);
+        c.lo = a.win_lo;
+        c.hi = a.win_hi;
         return overAll(pc, c);
     }
 

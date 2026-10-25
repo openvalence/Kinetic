@@ -2927,18 +2927,22 @@ TEST_CASE("conditioner: a window whose every run the ceilings reach is passed bi
     MESSAGE(windows << " windows, " << solvedKnots << " knots: conditioner on and off equal");
 }
 
-TEST_CASE("conditioner fuzz: garbage knot streams stay legal, inside the window, bounded in time and reported") {
-    // NaN and infinite targets and angles, duplicate, out-of-order, 0 and 1 us
-    // spaced times, targets far outside the window, absurd rates, a full
-    // timeline, alternating extremes, samples, at every machine class.
+TEST_CASE("garbage knot streams stay inside every ceiling and the window, conditioned or not, bounded in time and reported (kin-traw)") {
+    // NaN and infinite targets and angles, duplicate, out-of-order, 0, 1 us
+    // and sub-tick spaced times, long gaps, targets far outside the window,
+    // absurd rates and angles, a full timeline, alternating extremes, samples,
+    // live jogs and rest-if-last knots mixed, at every machine class, the
+    // conditioner off and on. Jerk is not judged here: a G1 corner with no
+    // ramp room keeps its step (kin-y6e).
     double worstMs = 0.0;
     int runs = 0, refused = 0, trimmed = 0, over = 0, violations = 0, outside = 0;
-    for (uint32_t seed = 1; seed <= 240; ++seed) {
+    for (uint32_t run = 0; run < 480; ++run) {
+        const uint32_t seed = run / 2 + 1;
         Rng r(seed * 2246822519u);
         const Limits sets[4] = {kCorpusSet, kLinearSet, kLinear10Set, kWeakSet};
         Config cfg;
         cfg.limits = sets[seed % 4];
-        cfg.condition = true;
+        cfg.condition = run % 2 != 0;
         cfg.smoothness = r.pick(2) ? 0.0f : r.uni(0.0f, 1.0f);
         const float p0 = r.pick(5) ? r.uni(0.0f, 1.0f) : r.uni(-0.5f, 1.5f);
         auto e = std::make_unique<Engine<>>(cfg, p0);
@@ -2948,7 +2952,7 @@ TEST_CASE("conditioner fuzz: garbage knot streams stay legal, inside the window,
         std::vector<State> s;
         for (uint64_t now = 0; now <= 2500 * kMs; now += kMs) {
             if (r.pick(4) == 0) {
-                const int kind = r.pick(10);
+                const int kind = r.pick(12);
                 const int count = kind == 9 ? 100 : 1 + r.pick(3);
                 for (int c = 0; c < count; ++c) {
                     Knot k;
@@ -2958,6 +2962,8 @@ TEST_CASE("conditioner fuzz: garbage knot streams stay legal, inside the window,
                         case 1: k.t_us = newest; break;                                       // a duplicate time
                         case 2: k.t_us = newest > 5000 ? newest - 5000 : 0; break;            // out of order
                         case 3: k.t_us = base + uint64_t(r.uni(1.0f, 3.0f) * 1000.0f); break; // absurd rate
+                        case 10: k.t_us = base + uint64_t(r.uni(1.0f, 20.0f)); break;         // sub-tick
+                        case 11: k.t_us = base + uint64_t(r.uni(300.0f, 3000.0f) * 1000.0f); break; // a long gap
                         default: k.t_us = base + uint64_t(r.uni(5.0f, 300.0f) * 1000.0f); break;
                     }
                     const int pk_kind = r.pick(8);
@@ -2966,12 +2972,14 @@ TEST_CASE("conditioner fuzz: garbage knot streams stay legal, inside the window,
                         : pk_kind == 2 ? r.uni(-10.0f, 10.0f)
                         : pk_kind == 3 ? float(c % 2)                                         // alternating extremes
                         : r.uni(0.0f, 1.0f);
-                    const int vk = r.pick(6);
+                    const int vk = r.pick(8);
                     if (vk == 1) { k.has_v = true; k.v = 0.0f; }
                     if (vk == 2) { k.has_v = true; k.v = r.uni(-1e6f, 1e6f); }
                     if (vk == 3) { k.has_v = true; k.v = std::numeric_limits<float>::quiet_NaN(); }
                     if (vk == 4) k.sample = true;
                     if (vk == 5) { k.sample = true; k.has_v = true; k.v = 0.0f; }
+                    if (vk == 6) k.rest_if_last = true;
+                    if (vk == 7) { k.has_v = true; k.v = r.uni(-2.0f, 2.0f) * cfg.limits.vmax; }
                     const auto c0 = std::chrono::steady_clock::now();
                     if (e->submit(k, now)) newest = std::max(newest, k.t_us); else ++refused;
                     worstMs = std::max(worstMs, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count());
@@ -2990,16 +2998,14 @@ TEST_CASE("conditioner fuzz: garbage knot streams stay legal, inside the window,
         const bool out = pk.lo < lo - 1e-3f || pk.hi > hi + 1e-3f;
         violations += bad;
         outside += out;
-        if (bad || out) MESSAGE("seed " << seed << ": peaks v " << pk.v / cfg.limits.vmax << " a " << pk.a / cfg.limits.amax << " of the ceilings, range " << pk.lo << ".." << pk.hi << " of " << lo << ".." << hi);
+        if (bad || out) MESSAGE("seed " << seed << (cfg.condition ? " conditioned" : "") << ": peaks v " << pk.v / cfg.limits.vmax << " a " << pk.a / cfg.limits.amax << " of the ceilings, range " << pk.lo << ".." << pk.hi << " of " << lo << ".." << hi);
     }
     MESSAGE(runs << " runs: " << refused << " knots refused, " << trimmed << " trimmed, " << over << " PieceOverCeiling; worst call " << worstMs << " ms");
-    // Constraint: the solver's legality on mixed streams is owed (kin-traw):
-    // as of 2026-10-24, 27 of 240 runs over a ceiling (63 with the
-    // conditioner off) and 2 past the window by at most 1.3e-3 (0.3 mm on
-    // 250 mm; a target is held to the window, which took the excursions of
-    // up to 10 windows away).
-    CHECK(violations <= 27);
-    CHECK(outside <= 2);
+    // Constraint: a fitted piece the passes leave over speed or acceleration
+    // still renders, reported (kin-traw, owed): 65 of the 480 runs as of
+    // 2026-10-24, every one with the conditioner off.
+    CHECK(violations <= 65);
+    CHECK(outside == 0);
     CHECK(trimmed > 0);
     CHECK(worstMs < 2000.0);
 }

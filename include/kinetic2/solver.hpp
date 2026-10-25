@@ -13,6 +13,9 @@
 //   PieceOverCeiling with its worst ratio (operator ruling owed, kin-y6e).
 //   Only a HARD knot (a live jog, or the tail of a run the pass cap stopped)
 //   may land after its time, at the end of Profile::point.
+// - Every position a knot asks is held to the window 0..1 first.
+// - Every run's end state is stoppable: the brake, HARD move or chase that
+//   follows it is legal.
 // - Every built piece is judged as the 1 ms grid reads it (the piece, its
 //   lead and start correction, the steps beside it, the last knot's brake);
 //   nothing over a ceiling is silent. A built piece over a ceiling tightens
@@ -631,12 +634,12 @@ inline constexpr float kSlackStep  = 0.95f;
 // arriving, the engine brakes from the knot.
 template <typename Report>
 inline void renderRun(const State& s, uint64_t s_us, const Knot* kn, size_t cnt, const handles::Cfg& c,
-                      Solved* out, size_t base, bool last, Report& report, Workspace& ws, uint64_t until_us = 0) {
+                      Solved* out, size_t base, Report& report, Workspace& ws, uint64_t until_us = 0) {
     K2_STAT(knots, cnt);
     handles::HKnot* k = ws.k;
     uint64_t* te = ws.t_us;
     const int me = int(cnt) + 1;
-    const bool through = until_us != 0 && last && !kn[cnt - 1].has_v && !kn[cnt - 1].sample;
+    const bool through = until_us != 0 && !kn[cnt - 1].has_v && !kn[cnt - 1].sample;
     const int m = me + (through ? 1 : 0);
     k[0] = handles::HKnot{};
     k[0].p = s.p; k[0].v = s.v; k[0].has_v = true; k[0].aIn = s.a;
@@ -763,7 +766,7 @@ inline void renderRun(const State& s, uint64_t s_us, const Knot* kn, size_t cnt,
                     const float da1 = std::fabs(handles::aEndOf(pc.q) - o.ramp.s0.a);
                     const float jj = std::fmax(std::fabs(handles::evalPiece(pc.q, 1.0f).j), std::fabs(o.ramp.jerk[0]));
                     if (da1 > c.lim.jmax * kStepS) step_ratio = std::fmax(step_ratio, da1 / j1ms + jj / c.lim.jmax);
-                } else if (last && r + 1 == me && o.v == 0.0f) {
+                } else if (r + 1 == me && o.v == 0.0f) {
                     // A rest end its corner ramp found no room for ends in the
                     // piece's acceleration: a brake from v = 0 is a reversal past
                     // the knot, so it is judged as the step to rest (kin-6da).
@@ -793,9 +796,11 @@ inline void renderRun(const State& s, uint64_t s_us, const Knot* kn, size_t cnt,
                 tighten(r, pr, true, resid);
                 tighten(r + 1, pr, false, resid);
             }
-            // The newest knot of a window may be the last: the engine brakes
-            // from it, inside the window. An authored angle is held lower.
-            if (last && r + 1 == me && !o.hard && (o.v != 0.0f || o.a != 0.0f)) {
+            // A run's end starts a profile: the engine's brake, a HARD move or a
+            // chase from its state, which must stop inside the ceilings and the
+            // window (a run into a HARD knot handed it speed past vmax, kin-traw).
+            // An authored angle is held lower.
+            if (r + 1 == me && !o.hard && (o.v != 0.0f || o.a != 0.0f)) {
                 const Profile br = Profile::brake(State{o.p, o.v, o.a}, 0, c.lim);
                 const State e = br.end();
                 const float gap = o.v > 0.0f ? c.hi - o.p : o.p - c.lo, run = std::fabs(e.p - o.p);
@@ -955,17 +960,18 @@ inline bool chaseRun(const State& s, uint64_t s_us, const Knot* kn, size_t cnt, 
 // always solved whole. until_us: a successor of the newest knot is expected
 // until then, 0 none (renderRun).
 // plan: the ceilings the motion in flight was planned under, when they were
-// lowered under it (chaseRun); null, the current ones.
+// lowered under it (chaseRun); null, the current ones. window: the bounds
+// judged (Engine's win_lo, win_hi); null, 0..1 and the origin.
 template <typename Report>
 inline size_t solveWindow(const State& origin, uint64_t origin_us, const Knot* knots, size_t n,
                           const Config& cfg, Solved* out, Report&& report, Workspace& ws, uint64_t until_us = 0,
-                          const Limits* plan = nullptr) {
+                          const Limits* plan = nullptr, const float* window = nullptr) {
     if (n == 0) return 0;
     K2_STAT(windows, 1);
     handles::Cfg c;
     c.lim = cfg.limits;
-    c.lo = std::fmin(0.0f, origin.p);
-    c.hi = std::fmax(1.0f, origin.p);
+    c.lo = window ? window[0] : std::fmin(0.0f, origin.p);
+    c.hi = window ? window[1] : std::fmax(1.0f, origin.p);
     c.holdEps = kHoldEps;
     c.lfloor = cfg.handle_floor;
     c.trim = cfg.trim_max * (c.hi - c.lo);
@@ -976,10 +982,13 @@ inline size_t solveWindow(const State& origin, uint64_t origin_us, const Knot* k
     State s = origin;
     uint64_t s_us = origin_us;
     size_t i = 0;
-    // Config::condition: a knot the conditioner moved, or one after it,
-    // reports its trim once, the share of its authored chord kept as
-    // rendered; every report names the authored position. A sample or HARD
-    // knot outside the window is held to it.
+    // A knot outside the window (0..1, never the origin's extension of it) is
+    // held to it, conditioned or not (kin-traw: unheld, a free knot at -7
+    // rendered there; held to an origin outside, a knot led the motion
+    // further out).
+    // Config::condition: a knot the conditioner moved, or one after it.
+    // Either reports its trim once, the share of its authored chord kept as
+    // rendered; every report names the authored position.
     const bool conditioning = cfg.condition && cfg.trim_max >= 1.0f;
     auto shareOf = [&](size_t r, size_t first, const State& from) {
         const float prev = r > first ? out[r - 1].knot_p : from.p, authoredPrev = r > first ? knots[r - 1].p : from.p;
@@ -988,14 +997,14 @@ inline size_t solveWindow(const State& origin, uint64_t origin_us, const Knot* k
         if (out[r].share < 1.0f && std::fabs(knots[r].p - authoredPrev) > c.holdEps)
             report(AnomalyKind::KnotTrimmed, r, out[r].t_us, knots[r].p, out[r].share);
     };
-    auto inWindow = [&](const Knot& k) { Knot h = k; h.p = std::fmin(c.hi, std::fmax(c.lo, k.p)); return h; };
+    auto inWindow = [&](const Knot& k) { Knot h = k; h.p = std::fmin(1.0f, std::fmax(0.0f, k.p)); return h; };
     while (i < n) {
         if (knots[i].sample && !knots[i].has_v) {
             // A run of position-only samples: the chase.
             size_t j = i + 1;
             while (j < n && j - i < kWindowKnots && knots[j].sample && !knots[j].has_v) ++j;
             bool held = false;
-            for (size_t r = i; conditioning && r < j; ++r) { ws.cond[r - i] = inWindow(knots[r]); held = held || ws.cond[r - i].p != knots[r].p; }
+            for (size_t r = i; r < j; ++r) { ws.cond[r - i] = inWindow(knots[r]); held = held || ws.cond[r - i].p != knots[r].p; }
             if (chaseRun(s, s_us, held ? ws.cond : knots + i, j - i, c, out + i, plan ? *plan : cfg.limits)) {
                 K2T_CHASE(i, j, out);
                 for (size_t r = i; r < j; ++r) {
@@ -1008,7 +1017,7 @@ inline size_t solveWindow(const State& origin, uint64_t origin_us, const Knot* k
                 continue;
             }
         }
-        const Knot kh = conditioning ? inWindow(knots[i]) : knots[i];
+        const Knot kh = inWindow(knots[i]);
         if (junctionOf(kh) == Junction::Hard && hardKnot(s, s_us, kh, c, out[i])) {
             K2T_HARD(i, out[i]);
             if (out[i].infeasible) report(AnomalyKind::PieceOverCeiling, i, out[i].t_us, knots[i].p, out[i].worst);
@@ -1022,17 +1031,20 @@ inline size_t solveWindow(const State& origin, uint64_t origin_us, const Knot* k
         while (j < n && j - i < kWindowKnots && junctionOf(knots[j]) != Junction::Hard) ++j;
         // trim_max under 1 bounds the render's own trims, which a conditioned
         // knot's would add to: the conditioner stands aside.
-        if (conditioning && cond::condition(s, s_us, knots + i, j - i, c.lim, c.lo, c.hi, c.holdEps, kMinSpanUs, ws.cond) > 0) {
+        bool held = false;
+        if (conditioning) held = cond::condition(s, s_us, knots + i, j - i, c.lim, 0.0f, 1.0f, c.holdEps, kMinSpanUs, ws.cond) > 0;
+        else for (size_t r = i; r < j; ++r) { ws.cond[r - i] = inWindow(knots[r]); held = held || ws.cond[r - i].p != knots[r].p; }
+        if (held) {
             const Knot* kc = ws.cond;
             auto moved = [&](size_t r) { return kc[r - i].p != knots[r].p || (r > i && kc[r - 1 - i].p != knots[r - 1].p); };
             auto rep = [&](AnomalyKind k, size_t idx, uint64_t t, float, float d) {
                 if (!(k == AnomalyKind::KnotTrimmed && moved(idx))) report(k, idx, t, knots[idx].p, d);
             };
             const State from = s;
-            renderRun(s, s_us, kc, j - i, c, out + i, i, j == n, rep, ws, until_us);
+            renderRun(s, s_us, kc, j - i, c, out + i, i, rep, ws, j == n ? until_us : 0);
             for (size_t r = i; r < j; ++r) if (moved(r)) shareOf(r, i, from);
         } else {
-            renderRun(s, s_us, knots + i, j - i, c, out + i, i, j == n, report, ws, until_us);
+            renderRun(s, s_us, knots + i, j - i, c, out + i, i, report, ws, j == n ? until_us : 0);
         }
         s = State{out[j - 1].p, out[j - 1].v, out[j - 1].a};
         s_us = out[j - 1].t_us;

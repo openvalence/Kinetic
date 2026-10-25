@@ -47,12 +47,22 @@ struct Profile {
         return o;
     }
 
+    // The state at the end of phase i. A phase into a constant one (a cruise,
+    // a hold) whose ramp lands within float rounding of no acceleration (1e-5
+    // of its change) ends at none: carried through a 2.2 s cruise, the residual
+    // moved a HARD move's landing 0.0047 windows past its target (kin-traw).
+    State phaseEnd(const State& s, int i) const {
+        State o = step(s, jerk[i], dt[i]);
+        if (i + 1 < n && jerk[i + 1] == 0.0f && std::fabs(o.a) <= 1e-5f * std::fabs(jerk[i] * dt[i])) o.a = 0.0f;
+        return o;
+    }
+
     // The state at seconds `t` from the start, held at the end past it.
     State atSeconds(float t) const {
         State s = s0;
         for (int i = 0; i < n; ++i) {
             if (t <= dt[i]) return step(s, jerk[i], t < 0.0f ? 0.0f : t);
-            s = step(s, jerk[i], dt[i]);
+            s = phaseEnd(s, i);
             t -= dt[i];
         }
         if (ends_at_rest) { s.v = 0.0f; s.a = 0.0f; }   // a brake ends at rest by construction; pin it
@@ -255,8 +265,11 @@ struct Profile {
         if (!(L.vmax > 0.0f) || !(L.amax > 0.0f)) return 1e30f;
         float worst = 0.0f;
         State s = s0;
+        // Constraint: the window is judged to 1e-5, the float rounding of a
+        // landing (solver.hpp hardKnot lands a move within it on its knot): at
+        // 1e-6 a move to rest on the wall read as leaving it (kin-traw).
         auto judge = [&](const State& x) {
-            if (x.p < lo - 1e-6f || x.p > hi + 1e-6f) worst = 1e30f;
+            if (x.p < lo - 1e-5f || x.p > hi + 1e-5f) worst = 1e30f;
             worst = std::fmax(worst, std::fabs(x.v) / L.vmax);
             worst = std::fmax(worst, std::fabs(x.a) / L.amax);
         };
@@ -273,7 +286,7 @@ struct Profile {
                     for (const float t : {(-s.a - r) / j, (-s.a + r) / j}) if (t > 0.0f && t < T) judge(step(s, j, t));
                 }
             } else if (s.a != 0.0f) { const float t = -s.v / s.a; if (t > 0.0f && t < T) judge(step(s, 0.0f, t)); }
-            s = step(s, j, T);
+            s = phaseEnd(s, i);
             judge(s);
         }
         return worst;
