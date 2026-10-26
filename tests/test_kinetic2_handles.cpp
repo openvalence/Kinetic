@@ -283,7 +283,7 @@ TEST_CASE("smooth: a crest and a hold-edge trough are passed flat, never past (k
     }
 }
 
-TEST_CASE("trim_max bounds every trim; a piece it leaves over a ceiling is reported") {
+TEST_CASE("trim_max bounds the render's trims; past it the engine still renders legal and reports the trim (kin-traw)") {
     const handles_fixture::Case& c = fixture("figure_tight");
     auto worst = [&](const Config& cfg, int& infeasible) {
         float m = 0.0f;
@@ -301,16 +301,31 @@ TEST_CASE("trim_max bounds every trim; a piece it leaves over a ceiling is repor
     MESSAGE("trim_max 1: worst trim " << whole << "; 0.1: " << bounded << ", " << bad << " pieces over a ceiling");
     CHECK(bounded <= 0.1f + 1e-6f);
     CHECK(bad > 0);
-    // Through the engine: the knots stay within the bound and the pieces over
-    // a ceiling are reported.
+    // Through the engine (operator ruling 2026-10-25): trim_max is the trim
+    // the client would like, never a license past a ceiling. A knot no trim
+    // within it reaches is passed by the fastest legal move toward it
+    // (solver.hpp passKnot), farther than the bound, and reported trimmed;
+    // nothing renders over a ceiling or out of the window.
     cfg.limits = {c.vmax, c.amax, c.jmax};
     Engine<> e(cfg, c.p[0]);
     for (int i = 1; i < c.n; ++i) { Knot k; k.t_us = uint64_t(c.t_ms[i]) * kMs; k.p = c.p[i]; REQUIRE(e.submit(k, 0)); }
-    for (int i = 1; i < c.n; ++i) CHECK(std::fabs(e.solved(0, size_t(i - 1)).knot_p - c.p[i]) <= 0.1f + kKnotTol);
-    int over = 0;
+    int past = 0;
+    for (int i = 1; i < c.n; ++i) past += std::fabs(e.solved(0, size_t(i - 1)).knot_p - c.p[i]) > 0.1f + kKnotTol;
+    CHECK(past > 0);
+    int over = 0, trimmed = 0;
     Anomaly a;
-    while (e.popAnomaly(a)) over += a.kind == uint8_t(AnomalyKind::PieceOverCeiling);
-    CHECK(over > 0);
+    while (e.popAnomaly(a)) { over += a.kind == uint8_t(AnomalyKind::PieceOverCeiling); trimmed += a.kind == uint8_t(AnomalyKind::KnotTrimmed); }
+    CHECK(trimmed >= past);
+    float v = 0.0f, acc = 0.0f, lo = 1e9f, hi = -1e9f;
+    for (unsigned t = 0; t <= c.t_ms[c.n - 1] + 500; ++t) {
+        const State x = e.stateAt(0, uint64_t(t) * kMs);
+        v = std::fmax(v, std::fabs(x.v)); acc = std::fmax(acc, std::fabs(x.a)); lo = std::fmin(lo, x.p); hi = std::fmax(hi, x.p);
+    }
+    MESSAGE("trim_max 0.1 through the engine: " << past << " knots trimmed past it, " << over << " PieceOverCeiling, peaks v " << v / c.vmax << " a " << acc / c.amax);
+    CHECK(v <= c.vmax * 1.001f);
+    CHECK(acc <= c.amax * 1.001f);
+    CHECK(lo >= std::fmin(0.0f, c.p[0]) - 1e-3f);
+    CHECK(hi <= std::fmax(1.0f, c.p[0]) + 1e-3f);
 }
 
 TEST_CASE("handle_floor: no fitted handle is shorter") {

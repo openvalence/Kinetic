@@ -695,9 +695,6 @@ inline size_t renderRun(const State& s, uint64_t s_us, const Knot* kn, size_t cn
         for (int x = 0; x < 3; ++x) { ws.last[r][x] = INFINITY; ws.ask[r][x] = 0.0f; }
     K2T_RUN(k, te, m, me, base);
     bool capped = false, rescue = false, early = false;
-    // Config::trim_max under 1 bounds every trim and keeps its pieces over a
-    // ceiling, reported: passKnot, which trims without bound, stands aside.
-    const bool net = c.trim >= c.hi - c.lo;
     for (int pass = 0;; ++pass) {
         K2_STAT(judges, 1);
         K2T_PASS(pass, rescue);
@@ -708,7 +705,7 @@ inline size_t renderRun(const State& s, uint64_t s_us, const Knot* kn, size_t cn
         // its start is fixed, and the passes that move its knot's angle took
         // four to twelve on the corpus's worst windows and kept less stroke
         // than passKnot does (kin-traw).
-        if (pass == 0 && net && out[0].infeasible) {
+        if (pass == 0 && out[0].infeasible) {
             handles::Over p1;
             overMemo(&ws.memo, handles::pieceOf(k, 0), handles::rendered(k[0]), c, &p1);
             if (std::fmax(p1.v, std::fmax(p1.a, p1.x)) > 1.0f + handles::kTol) { early = true; break; }
@@ -890,12 +887,13 @@ inline size_t renderRun(const State& s, uint64_t s_us, const Knot* kn, size_t cn
     // or the move's end); rf steps back while the move from its state cannot.
     // Reported PieceOverCeiling with the ratio its piece asked (kin-pfbw).
     // Constraint: no run renders a piece over speed, acceleration or the
-    // window (kin-traw). Its first such knot (rf, back while the state before
-    // it is not stoppable) is passKnot's, and the caller renders the knots
-    // after it from there: the return is the count of knots this run solved.
+    // window (kin-traw), whatever Config::trim_max: its first such knot (rf,
+    // back while the state before it is not stoppable) is passKnot's, trimmed
+    // past trim_max when it must be, and the caller renders the knots after
+    // it from there: the return is the count of knots this run solved.
     int rf = early ? 1 : me;
     for (int r = 1; !early && r < me; ++r)
-        if (capped ? ws.built[r] > bar : net && ws.vax[r] > 1.0f + handles::kTol) { rf = r; break; }
+        if (capped ? ws.built[r] > bar : ws.vax[r] > 1.0f + handles::kTol) { rf = r; break; }
     for (; rf > 1 && rf < me; --rf) {
         const Solved& p = out[rf - 2];
         const State ps{p.p, p.v, p.a};

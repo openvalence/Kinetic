@@ -81,7 +81,7 @@ The rest of the API:
 | `limits` | 3, 30, 500 | vmax, amax, jmax: ceilings, never targets |
 | `smoothness` | 0 | free knots: 0 is crisp (no overshoot between monotone knots), 1 is smooth (continuous acceleration, may overshoot), values between blend the two |
 | `handle_floor` | 0.15 | the shortest handle a ceiling fit may leave, as a share of its span |
-| `trim_max` | 1 | the farthest a knot moves toward its predecessor to fit the ceilings, as a share of the window |
+| `trim_max` | 1 | the most a knot should move toward its predecessor to fit the ceilings, as a share of the window; a knot no trim within it reaches is passed by the fastest legal move and reported trimmed past it, so no setting renders over a ceiling or out of the window |
 | `react_us` | 4000 | how far ahead of now a knot arriving mid-motion re-plans from |
 | `solve_budget` | 96 | the machine's bound on one planner run; not read yet |
 

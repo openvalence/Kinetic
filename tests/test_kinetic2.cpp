@@ -2934,8 +2934,8 @@ TEST_CASE("garbage knot streams stay inside every ceiling and the window, condit
     // and sub-tick spaced times, long gaps, targets far outside the window,
     // absurd rates and angles, a full timeline, alternating extremes, samples,
     // live jogs and rest-if-last knots mixed, at every machine class, the
-    // conditioner off and on. Jerk is not judged here: a G1 corner with no
-    // ramp room keeps its step (kin-y6e).
+    // conditioner off and on, trim_max 1, 0.5 and 0.25. Jerk is not judged
+    // here: a G1 corner with no ramp room keeps its step (kin-y6e).
     double worstMs = 0.0;
     int runs = 0, refused = 0, trimmed = 0, over = 0, violations = 0, outside = 0;
     for (uint32_t run = 0; run < 480; ++run) {
@@ -2945,6 +2945,8 @@ TEST_CASE("garbage knot streams stay inside every ceiling and the window, condit
         Config cfg;
         cfg.limits = sets[seed % 4];
         cfg.condition = run % 2 != 0;
+        const float trims[3] = {1.0f, 0.5f, 0.25f};
+        cfg.trim_max = trims[(run / 8) % 3];
         cfg.smoothness = r.pick(2) ? 0.0f : r.uni(0.0f, 1.0f);
         const float p0 = r.pick(5) ? r.uni(0.0f, 1.0f) : r.uni(-0.5f, 1.5f);
         auto e = std::make_unique<Engine<>>(cfg, p0);

@@ -92,13 +92,13 @@ struct Config {
     // The shortest handle a ceiling fit may leave a piece, share of its span:
     // the sharpest a fit may bend it. Held to at least handles::kLMin.
     float    handle_floor   = 0.15f;
-    // The farthest a knot moves toward its predecessor to fit the ceilings,
-    // share of the window span. Below 1 a piece no trim within it makes legal
-    // renders over a ceiling, reported PieceOverCeiling, the newest knot's
-    // included. 0 turns trims off. At 1 no piece renders over speed,
-    // acceleration or the window (solver.hpp passKnot, kin-traw).
-    // Constraint: below 1 the solver is not SAFE for every input; an operator
-    // ruling on the knob is owed (kin-traw).
+    // The most a knot should move toward its predecessor to fit the ceilings,
+    // share of the window span: the client's preference, never a license.
+    // A piece no trim within it makes legal is passed by the fastest legal
+    // move toward its knot (solver.hpp passKnot), trimmed past trim_max and
+    // reported KnotTrimmed with the share kept: no setting renders over
+    // speed, acceleration or the window (operator ruling 2026-10-25,
+    // kin-traw). 0 turns the render's own trims off.
     float    trim_max       = 1.0f;
     // Before the render, knots no motion under the ceilings reaches move to
     // the farthest it does (conditioner.hpp), reported KnotTrimmed with the
