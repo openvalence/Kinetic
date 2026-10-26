@@ -1,11 +1,22 @@
 # Agent Instructions
 
+This file is documentation, not policy: the Canon and the repo's rules files rule; a contradiction here is a defect here.
+
+| What | Where |
+|---|---|
+| The Canon (C-1..C-12, the Canon Flag, the amendment ritual) | `../Nucleus/.claude/rules/governance.md`, its one home; this repo has no copy |
+| Rules | `CONTRIBUTING.md`: the three rules a change keeps, and the native suite commands |
+| Lint (zero findings is the bar) | none; the bar is the native suites in `CONTRIBUTING.md`, all green |
+| Board | `bd`, prefix `kin-` |
+| Formulas (workspace-root `.beads/formulas`, poured from inside this repo) | `kinetic-change`: edit, suites and fingerprint, RFC-105 log, the Nucleus pin request |
+| Consumer | Nucleus compiles this repo in place, pinned by its `kinetic.pin`; the bump is the operator's |
+
 This project uses **bd** (beads) for issue tracking. Run `bd prime` for full workflow context.
 
 > **Architecture in one line:** Issues live in a local Dolt database
 > (`.beads/dolt/`); cross-machine sync uses `bd dolt push/pull` (a
 > git-compatible protocol), stored under `refs/dolt/data` on your git
-> remote — separate from `refs/heads/*` where your code lives.
+> remote, separate from `refs/heads/*` where your code lives.
 > `.beads/issues.jsonl` is a passive export, not the wire protocol.
 >
 > See [SYNC_CONCEPTS.md](https://github.com/gastownhall/beads/blob/main/docs/SYNC_CONCEPTS.md)
