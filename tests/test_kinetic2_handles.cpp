@@ -191,10 +191,14 @@ TEST_CASE("smoothness 0 and 1 render the pchip and smooth styles bit for bit") {
     // where it took Makima's angle; pchip is unchanged. Both engine hashes
     // accepted 2026-10-22 (kin-f0yr change 3): built start-corrected pieces
     // judged at their exact peaks; was 0xa6fac79f561c2021, 0xf809a2cf0639093e.
+    // Both engine hashes moved with kin-icew (0x923b1a7a1e7d2864 ->
+    // 0xf6430bd6c109e59a, 0xa2108375e4ef5343 -> 0xe0299b2eab186cce): a
+    // re-plan's first piece carries its start step exactly; the streamed
+    // runs change, the bundles do not.
     CHECK(bareHash(0.0f) == 0x137dfc85e450fd0dull);
     CHECK(bareHash(1.0f) == 0xc99cb88b53ab265cull);
-    CHECK(engineHash(0.0f) == 0x923b1a7a1e7d2864ull);
-    CHECK(engineHash(1.0f) == 0xa2108375e4ef5343ull);
+    CHECK(engineHash(0.0f) == 0xf6430bd6c109e59aull);
+    CHECK(engineHash(1.0f) == 0xe0299b2eab186cceull);
 }
 
 TEST_CASE("smoothness: crests and hold edges are flat at every value; the lengths change, not the extrema") {
