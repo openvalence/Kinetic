@@ -189,6 +189,35 @@ TEST_CASE("a brake under a lower amax than the deceleration in flight never reve
     CHECK(peak_a <= A * 1.001f);
 }
 
+TEST_CASE("a knot submitted while the starvation brake ends inside the reaction horizon: the brake renders to its end (kin-icew)") {
+    // Dropped there, the samples before the brake's end read its end state:
+    // a step in v and a, up to 4.3 jmax on the 1 ms grid.
+    Config cfg; cfg.limits = {3.0f, 30.0f, 500.0f};
+    const Knot k = knotAt(200 * kMs, 0.7f);
+    uint64_t end = 0;
+    {
+        Engine<> probe(cfg, 0.5f);
+        probe.expect(1000 * kMs);
+        REQUIRE(probe.submit(k, 0));
+        for (uint64_t t = 200 * kMs; t < 2000 * kMs && !end; t += 100) { const State s = probe.stateAt(0, t); if (s.v == 0.0f && s.a == 0.0f) end = t; }
+    }
+    REQUIRE(end > 200 * kMs);
+    for (const uint64_t before : {1 * kMs, 2 * kMs, 3 * kMs}) {
+        Engine<> e(cfg, 0.5f);
+        e.expect(1000 * kMs);
+        REQUIRE(e.submit(k, 0));
+        const uint64_t at = (end - before) / kMs * kMs;
+        auto s = sweep(e, 0, at);
+        REQUIRE(e.submit(knotAt(end + 300 * kMs, 0.4f), at));
+        const auto rest = sweep(e, at + kMs, end + 600 * kMs);
+        s.insert(s.end(), rest.begin(), rest.end());
+        float j = 0.0f;
+        for (size_t i = 1; i < s.size(); ++i) j = std::fmax(j, std::fabs(s[i].a - s[i - 1].a) / 1e-3f);
+        CAPTURE(before);
+        CHECK(j <= cfg.limits.jmax * (1.0f + handles::kTol));
+    }
+}
+
 TEST_CASE("reset forgets everything and holds the new position") {
     Engine<> e(Config{}, 0.5f);
     REQUIRE(e.submit(knotAt(300 * kMs, 0.9f), 0));
@@ -587,13 +616,11 @@ TEST_CASE("property: random knot sequences never exceed a ceiling or the window 
         // No knot hands the next piece or a brake a state past vmax or amax, even
         // after a piece over a ceiling (kin-554).
         CHECK(junction == 0);
-        // Constraint: a G1 knot whose corner ramp has no room in its spans keeps
-        // an acceleration step (a 1 ms jerk spike) and is reported
-        // PieceOverCeiling: 81 of 4000 runs at smoothness 0 and at 0.25 as of
-        // 2026-10-09 (kin-6da), the most of any set. Acceptance (c) bars it; rule 5 as
-        // written renders it. Operator ruling owed (kin-y6e).
+        // Jerk holds too: a G1 knot whose corner ramp has no room in its spans
+        // is passed by the fastest legal move toward it (kin-icew; was a 1 ms
+        // jerk spike in up to 79 of 4000 runs per set, reported).
         CHECK(withoutFail == 0);
-        CHECK(why[2] <= 82);
+        CHECK(why[2] == 0);
         CHECK(why[5] == 0);
         CHECK(why[4] == 0);
         // A corner ramp passes a reachable knot: its walk-back settles, or keeps
@@ -2934,28 +2961,48 @@ TEST_CASE("garbage knot streams stay inside every ceiling and the window, condit
     // and sub-tick spaced times, long gaps, targets far outside the window,
     // absurd rates and angles, a full timeline, alternating extremes, samples,
     // live jogs and rest-if-last knots mixed, at every machine class, the
-    // conditioner off and on, trim_max 1, 0.5 and 0.25. Jerk is not judged
-    // here: a G1 corner with no ramp room keeps its step (kin-y6e).
+    // conditioner off and on, trim_max 1, 0.5 and 0.25. Runs 480 on are
+    // segment streams the way Nucleus's arbiter feeds them: a start more than
+    // one tick past the newest knot first gets a v = 0 hold knot there. Jerk is
+    // judged on the 1 ms grid too (kin-icew), allowing what a step under
+    // kStepS (ends match, engine_piece.hpp) reads beside a ramp at jmax.
     double worstMs = 0.0;
-    int runs = 0, refused = 0, trimmed = 0, over = 0, violations = 0, outside = 0;
-    for (uint32_t run = 0; run < 480; ++run) {
-        const uint32_t seed = run / 2 + 1;
-        Rng r(seed * 2246822519u);
+    int runs = 0, refused = 0, trimmed = 0, over = 0, violations = 0, outside = 0, jerky = 0;
+    for (uint32_t run = 0; run < 720; ++run) {
+        const bool segs = run >= 480;
+        const uint32_t seed = (segs ? run - 480 : run) / 2 + 1;
+        Rng r(seed * 2246822519u + (segs ? 0x9e3779b9u : 0u));
         const Limits sets[4] = {kCorpusSet, kLinearSet, kLinear10Set, kWeakSet};
         Config cfg;
         cfg.limits = sets[seed % 4];
         cfg.condition = run % 2 != 0;
         const float trims[3] = {1.0f, 0.5f, 0.25f};
-        cfg.trim_max = trims[(run / 8) % 3];
+        cfg.trim_max = trims[((segs ? run - 480 : run) / 8) % 3];
         cfg.smoothness = r.pick(2) ? 0.0f : r.uni(0.0f, 1.0f);
         const float p0 = r.pick(5) ? r.uni(0.0f, 1.0f) : r.uni(-0.5f, 1.5f);
         auto e = std::make_unique<Engine<>>(cfg, p0);
         const float lo = std::fmin(0.0f, p0), hi = std::fmax(1.0f, p0);
-        uint64_t newest = 0;
+        uint64_t newest = 0, next = 60 * kMs;
+        float newest_p = p0;
         Peaks pk;
         std::vector<State> s;
         for (uint64_t now = 0; now <= 2500 * kMs; now += kMs) {
-            if (r.pick(4) == 0) {
+            // Each segment sent 60 ms before its start, 5 to 300 ms long; a
+            // fifth start after a gap, a fifth a few microseconds late.
+            while (segs && now + 60 * kMs >= next) {
+                const uint64_t start = std::max(next, now + kMs);
+                if (start >= newest + kMs) {
+                    if (e->submit(knotAt(start, newest_p, true, 0.0f), now)) newest = start; else ++refused;
+                }
+                Knot k = knotAt(start + uint64_t(r.uni(5.0f, 300.0f) * 1000.0f), r.uni(0.0f, 1.0f));
+                const int vk = r.pick(6);
+                if (vk == 1) { k.has_v = true; k.v = 0.0f; }
+                if (vk == 2) { k.has_v = true; k.v = r.uni(-1.0f, 1.0f) * cfg.limits.vmax; }
+                if (e->submit(k, now)) { newest = k.t_us; newest_p = k.p; } else ++refused;
+                const int g = r.pick(5);
+                next = k.t_us + (g == 0 ? uint64_t(r.uni(2.0f, 400.0f) * 1000.0f) : g == 1 ? uint64_t(r.uni(1.0f, 3000.0f)) : 0);
+            }
+            if (!segs && r.pick(4) == 0) {
                 const int kind = r.pick(12);
                 const int count = kind == 9 ? 100 : 1 + r.pick(3);
                 for (int c = 0; c < count; ++c) {
@@ -3000,13 +3047,16 @@ TEST_CASE("garbage knot streams stay inside every ceiling and the window, condit
         ++runs;
         const bool bad = pk.v > cfg.limits.vmax * 1.001f || pk.a > cfg.limits.amax * 1.001f;
         const bool out = pk.lo < lo - 1e-3f || pk.hi > hi + 1e-3f;
+        const bool jerk = pk.j > cfg.limits.jmax * (1.0f + handles::kTol + kStepS / handles::kTick);
         violations += bad;
         outside += out;
-        if (bad || out) MESSAGE("seed " << seed << (cfg.condition ? " conditioned" : "") << ": peaks v " << pk.v / cfg.limits.vmax << " a " << pk.a / cfg.limits.amax << " of the ceilings, range " << pk.lo << ".." << pk.hi << " of " << lo << ".." << hi);
+        jerky += jerk;
+        if (bad || out || jerk) MESSAGE((segs ? "segments seed " : "seed ") << seed << (cfg.condition ? " conditioned" : "") << ": peaks v " << pk.v / cfg.limits.vmax << " a " << pk.a / cfg.limits.amax << " j " << pk.j / cfg.limits.jmax << " of the ceilings, range " << pk.lo << ".." << pk.hi << " of " << lo << ".." << hi);
     }
-    MESSAGE(runs << " runs: " << refused << " knots refused, " << trimmed << " trimmed, " << over << " PieceOverCeiling; worst call " << worstMs << " ms");
+    MESSAGE(runs << " runs: " << refused << " knots refused, " << trimmed << " trimmed, " << over << " PieceOverCeiling, " << jerky << " over jmax; worst call " << worstMs << " ms");
     CHECK(violations == 0);
     CHECK(outside == 0);
+    CHECK(jerky == 0);
     CHECK(trimmed > 0);
     CHECK(worstMs < 2000.0);
 }

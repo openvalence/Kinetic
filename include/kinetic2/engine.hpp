@@ -610,10 +610,14 @@ private:
     // is past it.
     void replanFromBrake(Axis& a, uint64_t now_us) {
         const uint64_t tr = now_us + _cfg.react_us;
+        a.committed = a.piece;
+        a.has_committed = true;
+        // A brake ending inside the horizon renders to its end (the origin
+        // already sits there): dropped, the samples before the origin read
+        // its end state, a step in v and a.
         if (tr < a.piece.end_us) {
-            a.committed = a.piece; a.committed.end_us = tr;
+            a.committed.end_us = tr;
             a.origin = a.piece.at(tr); a.origin_us = tr;
-            a.has_committed = true;
         }
     }
 

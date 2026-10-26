@@ -96,9 +96,9 @@ struct Config {
     // share of the window span: the client's preference, never a license.
     // A piece no trim within it makes legal is passed by the fastest legal
     // move toward its knot (solver.hpp passKnot), trimmed past trim_max and
-    // reported KnotTrimmed with the share kept: no setting renders over
-    // speed, acceleration or the window (operator ruling 2026-10-25,
-    // kin-traw). 0 turns the render's own trims off.
+    // reported KnotTrimmed with the share kept: no setting renders over a
+    // ceiling or the window (operator ruling 2026-10-25, kin-traw; jerk,
+    // kin-icew). 0 turns the render's own trims off.
     float    trim_max       = 1.0f;
     // Before the render, knots no motion under the ceilings reaches move to
     // the farthest it does (conditioner.hpp), reported KnotTrimmed with the
