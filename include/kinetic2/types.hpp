@@ -76,6 +76,11 @@ constexpr Junction junctionOf(const Knot& k) {
 // one only where one choice is more accurate in one place and less in another
 // (operator ruling 2026-10-05); the default is the behavior the bench says is
 // optimal. See: Valence RFC-108 (the set).
+// Constraint: KINETIC2_CONDITION is for A/B builds only (kin-quis); firmware
+// and wasm build the default.
+#ifndef KINETIC2_CONDITION
+#define KINETIC2_CONDITION false
+#endif
 struct Config {
     Limits   limits{};
     // How free knots render: 0 crisp (pchip: no overshoot between monotone
@@ -87,11 +92,20 @@ struct Config {
     // The shortest handle a ceiling fit may leave a piece, share of its span:
     // the sharpest a fit may bend it. Held to at least handles::kLMin.
     float    handle_floor   = 0.15f;
-    // The farthest a knot moves toward its predecessor to fit the ceilings,
-    // share of the window span. Below 1 a piece no trim within it makes legal
-    // renders over a ceiling, reported PieceOverCeiling, the newest knot's
-    // included. 0 turns trims off.
+    // The most a knot should move toward its predecessor to fit the ceilings,
+    // share of the window span: the client's preference, never a license.
+    // A piece no trim within it makes legal is passed by the fastest legal
+    // move toward its knot (solver.hpp passKnot), trimmed past trim_max and
+    // reported KnotTrimmed with the share kept: no setting renders over
+    // speed, acceleration or the window (operator ruling 2026-10-25,
+    // kin-traw). 0 turns the render's own trims off.
     float    trim_max       = 1.0f;
+    // Before the render, knots no motion under the ceilings reaches move to
+    // the farthest it does (conditioner.hpp), reported KnotTrimmed with the
+    // share of the authored chord kept; the render trims only what is left.
+    // Runs the ceilings reach are untouched. Off: the render's trims alone.
+    // Off by default until the solver passes the nudge gate (kin-2slb).
+    bool     condition      = KINETIC2_CONDITION;
     // A knot arriving while the axis moves re-plans from the state this far
     // ahead of now; the curve up to there is committed. Long enough that the
     // re-plan never starts inside a piece too short to bend legally, short
