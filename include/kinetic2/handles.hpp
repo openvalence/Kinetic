@@ -787,6 +787,7 @@ struct Room {
     bool  intoFlat = false;
     float aEnd = NAN;         // the end acceleration the next piece's start ramp asks; NAN: free
     float aEndTol = INFINITY; // how far from it the end may be
+    bool  strict = true;      // judge the piece the engine builds (its ramps' room); off: the knot-to-knot piece
 };
 
 // The start ramp's share of its room (> 1: it does not fit).
@@ -866,8 +867,28 @@ inline Fit fitPiece(const HKnot& L, const HKnot& R, float pL, float pR, const Cf
         q.i0 = std::fmin(kLMax, std::fmax(floor, L.lOut * f));
         q.i1 = std::fmin(kLMax, std::fmax(floor, R.lIn * f));
         const float ro = std::fmax(room ? roomOver(q, *room, cs.lim.jmax) : 0.0f, monoOver(q, cs));
+        // The ceilings as the span the corner ramps leave the piece tightens
+        // them: the start ramp's half (whole from a flat knot) and the ramp to
+        // rest into a flat one come out of this span, and the same displacement
+        // in T' = T - h reads v T / T', a (T / T')^2, j (T / T')^3.
+        Cfg cj = cs;
+        if (room && room->strict) {
+            float h = 0.0f;
+            if (!std::isnan(room->aIn)) {
+                const float tr = std::fabs(aStartOf(q) - room->aIn) / cs.lim.jmax;
+                if (tr > 0.0f) h += (room->fromFlat ? tr : 0.5f * tr);
+            }
+            if (room->intoFlat) {
+                const float tr = std::fabs(aEndOf(q)) / cs.lim.jmax;
+                if (tr > 0.0f) h += tr;
+            }
+            if (h > 0.0f) {
+                const float sc = h < q.T ? q.T / (q.T - h) : 1e3f;
+                cj.lim.amax /= sc * sc; cj.lim.jmax /= sc * sc * sc;
+            }
+        }
         const float o = std::fmax(ro, ro > 1.0f + kTol && ro >= bound_ && !parts ? ro
-                                      : overOf(q, pL, cs, parts ? INFINITY : bound_, parts));
+                                      : overOf(q, pL, cj, parts ? INFINITY : bound_, parts));
         K2T_JUDGE(f, q, pL, cs, ro, o);
         return Fit{f, q.i0, q.i1, o, o <= 1.0f + kTol};
     };
@@ -1091,6 +1112,25 @@ inline int nudge(HKnot* k, int n, const Cfg& c, bool* capped = nullptr) {
             K2T_RETRY();
             search();
             if (!f.legal) { f = fa; dp = da; }
+        }
+        // No fit legal as the engine builds it: the knot-to-knot piece is
+        // fitted instead (the passes answer the build, as before): the strict
+        // judge adds trims, never a piece the render gives up on.
+        if (!f.legal && c.railStop && cur.strict) {
+            cur.strict = false;
+            cur.aEnd = rm.aEnd;
+            cur.aEndTol = rm.aEndTol;
+            K2T_RETRY();
+            search();
+            if (!f.legal && c.railStop && !std::isnan(rm.aEnd)) {
+                const Fit fa = f;
+                const float da = dp;
+                cur.aEnd = NAN;
+                cur.aEndTol = INFINITY;
+                K2T_RETRY();
+                search();
+                if (!f.legal) { f = fa; dp = da; }
+            }
         }
         // Still over (railStop): L's angle is faster than its span can stop.
         // Its cap holds it from the next solve on; the origin's live angle is

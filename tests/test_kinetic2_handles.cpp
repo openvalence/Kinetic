@@ -195,10 +195,14 @@ TEST_CASE("smoothness 0 and 1 render the pchip and smooth styles bit for bit") {
     // 0xf6430bd6c109e59a, 0xa2108375e4ef5343 -> 0xe0299b2eab186cce): a
     // re-plan's first piece carries its start step exactly; the streamed
     // runs change, the bundles do not.
-    CHECK(bareHash(0.0f) == 0x137dfc85e450fd0dull);
-    CHECK(bareHash(1.0f) == 0xc99cb88b53ab265cull);
-    CHECK(engineHash(0.0f) == 0xf6430bd6c109e59aull);
-    CHECK(engineHash(1.0f) == 0xe0299b2eab186cceull);
+    // All four moved 2026-10-30 (kin-1h7q): the render fits a piece against
+    // the ceilings its corner ramps' room tightens, and a corner ramp into a
+    // flat knot lands at rest on it; was 0x137dfc85e450fd0d,
+    // 0xc99cb88b53ab265c, 0xf6430bd6c109e59a, 0xe0299b2eab186cce.
+    CHECK(bareHash(0.0f) == 0x969999f231826693ull);
+    CHECK(bareHash(1.0f) == 0xeda2d162853966dfull);
+    CHECK(engineHash(0.0f) == 0x886aa7c966d97b33ull);
+    CHECK(engineHash(1.0f) == 0x7234967450e5c627ull);
 }
 
 TEST_CASE("smoothness: crests and hold edges are flat at every value; the lengths change, not the extrema") {

@@ -360,6 +360,20 @@ inline void cornerAt(Solved& o, float aL, float aR, bool from_flat, bool into_fl
                 && 2 * (l_us > h_us ? l_us - h_us + kMinSpanUs : 0) <= tr_us) {
                 use_us = l_us;
                 jr = -aL / (float(l_us) * 1e-6f);
+            } else if (use_us > h_us && h_us > 0) {
+                // A head ending harder than planned lands only past the knot at
+                // jmax, passing the knot still moving. Landing on the knot from
+                // its end reads over jmax by what the head missed its plan by
+                // (under kStepS: match() leaves that much) and leaves a residual
+                // speed under the rest snap: a knot at rest at its time, taken
+                // while the read is within the bar.
+                const float hs = float(h_us) * 1e-6f, jh = -aL / hs, rj = std::fabs(jh) / L.jmax;
+                const State ex = Profile::step(w, jh, hs);
+                if (1.0f + std::fmax(0.0f, rj - 1.0f) * std::fmin(hs, handles::kTick) / handles::kTick <= 1.0f + handles::kTol
+                    && std::fabs(ex.v) <= L.vmax * 1e-4f + L.amax * kStepS) {
+                    use_us = h_us;
+                    jr = jh;
+                }
             }
         }
         const float hk = float(h_us) * 1e-6f;
@@ -382,8 +396,10 @@ inline void cornerAt(Solved& o, float aL, float aR, bool from_flat, bool into_fl
     // starts from it, so the curve has no jump.
     State exit = Profile::step(w, jr, Tu);
     // A ramp into a flat span lands at rest; what is left of v and a is the
-    // microsecond rounding of its length, below what a sample reads.
-    if (into_flat && aR == 0.0f && std::fabs(exit.v) <= L.vmax * 1e-4f && std::fabs(exit.a) <= L.amax * 1e-3f) {
+    // microsecond rounding of its length and what a head that settled within
+    // kStepS of its planned end acceleration leaves a ramp at jmax (at most
+    // amax * kStepS of speed), below what a sample reads.
+    if (into_flat && aR == 0.0f && std::fabs(exit.v) <= L.vmax * 1e-4f + L.amax * kStepS && std::fabs(exit.a) <= L.amax * 1e-3f) {
         exit.v = 0.0f; exit.a = 0.0f;
         ramp.ends_at_rest = true;
     }
@@ -843,8 +859,14 @@ inline size_t renderRun(const State& s, uint64_t s_us, const Knot* kn, size_t cn
                     if (std::fabs(o.ramp.s0.v) / c.lim.vmax >= pr.v && std::fabs(e.v) / c.lim.vmax < pr.v) resid |= 1u;
                     if (std::fabs(o.ramp.s0.a) / c.lim.amax >= pr.a && std::fabs(e.a) / c.lim.amax < pr.a) resid |= 2u;
                 }
-                tighten(r, pr, true, resid);
-                tighten(r + 1, pr, false, resid);
+                // A ramp's jerk is exact, never read under by the u sampling
+                // a built piece is judged at: within the bar it asks nothing
+                // (a landing on a flat knot from a head that ends within
+                // kStepS of its plan reads a hair over jmax).
+                handles::Over pa = pr;
+                if (pa.j <= 1.0f + handles::kTol) pa.j = 0.0f;
+                tighten(r, pa, true, resid);
+                tighten(r + 1, pa, false, resid);
             }
             // A run's end starts a profile: the engine's brake, a HARD move or a
             // chase from its state, which must stop inside the ceilings and the
