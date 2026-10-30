@@ -1041,7 +1041,11 @@ inline int nudge(HKnot* k, int n, const Cfg& c, bool* capped = nullptr) {
             hint = 0;
             dp = hold ? L.dp : 0.0f;
             K2T_PHASE(0);
-            f = fitAt(R.p + dp, INFINITY);
+            // Under the strict judge only a legal fit is kept (the knot-to-knot
+            // judge fits again when there is none), so its searches are
+            // legality tests: no least-over walk, no quarters, no flat hold.
+            f = fitAt(R.p + dp, cur.strict ? 1.0f + kTol : INFINITY);
+            if (!f.legal && cur.strict && (hold || !canTrim)) return;
             if (!f.legal && !hold && canTrim) {
                 const float dir = (pL > R.p) ? 1.0f : (pL < R.p) ? -1.0f : 0.0f;
                 float lo = 0.0f, hi = std::fmin(c.trim, std::fabs(R.p - pL));
@@ -1056,6 +1060,28 @@ inline int nudge(HKnot* k, int n, const Cfg& c, bool* capped = nullptr) {
                     }
                     f = fh;
                     dp = dir * hi;
+                } else if (cur.strict) {
+                    // The quarters as legality tests: the first legal one is the
+                    // fit (the smallest of the four moves), none is the tier's end.
+                    int ql = 0;
+                    for (int q = 1; q <= 4 && !ql; ++q) {
+                        const float d = dir * 0.25f * static_cast<float>(q) * hi;
+                        K2T_PHASE(30 + q);
+                        const Fit fq = fitAt(R.p + d, 1.0f + kTol);
+                        if (fq.legal) { f = fq; dp = d; ql = q; }
+                    }
+                    if (!ql) return;
+                    if (i == 0 && L.vel != 0.0f) {
+                        float qlo = 0.25f * static_cast<float>(ql - 1) * hi, qhi = 0.25f * static_cast<float>(ql) * hi;
+                        f = fitAt(R.p + dir * qhi, 1.0f + kTol, true);
+                        dp = dir * qhi;
+                        for (int s = 0; s < 16; ++s) {
+                            const float mid = 0.5f * (qlo + qhi);
+                            K2T_PHASE(10 + s);
+                            const Fit fm = fitAt(R.p + dir * mid, 1.0f + kTol, true);
+                            if (fm.legal) { qhi = mid; f = fm; dp = dir * mid; } else { qlo = mid; }
+                        }
+                    }
                 } else {
                     // Constraint: reachable (kin-ay9). The full move is a zero stroke,
                     // illegal while L's angle heads into the span faster than the span
