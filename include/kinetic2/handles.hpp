@@ -787,6 +787,7 @@ struct Room {
     bool  intoFlat = false;
     float aEnd = NAN;         // the end acceleration the next piece's start ramp asks; NAN: free
     float aEndTol = INFINITY; // how far from it the end may be
+    bool  strict = true;      // judge the piece the engine builds (its ramps' room); off: the knot-to-knot piece
 };
 
 // The start ramp's share of its room (> 1: it does not fit).
@@ -837,6 +838,22 @@ inline Fit fitPiece(const HKnot& L, const HKnot& R, float pL, float pR, const Cf
     cs.lim.jmax *= R.slack[2];
     Fit best;
     best.o = INFINITY;
+    // A legality test (bound at the tolerance) of a piece no length factor
+    // makes legal is decided without a judge: any motion's peak speed is at
+    // least its mean |D| / T, and its peak acceleration at least the mean
+    // |s1 - s0| / T and 4 |D - (s0 + s1) T / 2| / T^2 - |s1 - s0| / T (the
+    // bang-bang bound with the end velocities' trapezoid taken out). Judged a
+    // percent past the bar, so a judge reading a peak under its true value
+    // never disagrees; the walk it skips found every factor over (its first
+    // legal factor is the same: none).
+    if (bound <= 1.0f + kTol) {
+        const float T = R.t - L.t, D = pR - pL, bar = (1.0f + kTol) * 1.01f;
+        const float dv = std::fabs(R.vel - L.vel) / T, dp = 4.0f * std::fabs(D - 0.5f * (L.vel + R.vel) * T) / (T * T);
+        if (std::fabs(D) / T > cs.lim.vmax * bar || std::fmax(dv, dp - dv) > cs.lim.amax * bar) {
+            best.o = 2.0f * bar;
+            return best;
+        }
+    }
     // Which side of 1 can help, read at k = 1: a speed or window excess wants
     // shorter handles, an acceleration or jerk excess longer ones; the room
     // (a corner ramp's fit) and both at once keep the full walk. The order is
@@ -850,8 +867,28 @@ inline Fit fitPiece(const HKnot& L, const HKnot& R, float pL, float pR, const Cf
         q.i0 = std::fmin(kLMax, std::fmax(floor, L.lOut * f));
         q.i1 = std::fmin(kLMax, std::fmax(floor, R.lIn * f));
         const float ro = std::fmax(room ? roomOver(q, *room, cs.lim.jmax) : 0.0f, monoOver(q, cs));
+        // The ceilings as the span the corner ramps leave the piece tightens
+        // them: the start ramp's half (whole from a flat knot) and the ramp to
+        // rest into a flat one come out of this span, and the same displacement
+        // in T' = T - h reads v T / T', a (T / T')^2, j (T / T')^3.
+        Cfg cj = cs;
+        if (room && room->strict) {
+            float h = 0.0f;
+            if (!std::isnan(room->aIn)) {
+                const float tr = std::fabs(aStartOf(q) - room->aIn) / cs.lim.jmax;
+                if (tr > 0.0f) h += (room->fromFlat ? tr : 0.5f * tr);
+            }
+            if (room->intoFlat) {
+                const float tr = std::fabs(aEndOf(q)) / cs.lim.jmax;
+                if (tr > 0.0f) h += tr;
+            }
+            if (h > 0.0f) {
+                const float sc = h < q.T ? q.T / (q.T - h) : 1e3f;
+                cj.lim.amax /= sc * sc; cj.lim.jmax /= sc * sc * sc;
+            }
+        }
         const float o = std::fmax(ro, ro > 1.0f + kTol && ro >= bound_ && !parts ? ro
-                                      : overOf(q, pL, cs, parts ? INFINITY : bound_, parts));
+                                      : overOf(q, pL, cj, parts ? INFINITY : bound_, parts));
         K2T_JUDGE(f, q, pL, cs, ro, o);
         return Fit{f, q.i0, q.i1, o, o <= 1.0f + kTol};
     };
@@ -1004,7 +1041,11 @@ inline int nudge(HKnot* k, int n, const Cfg& c, bool* capped = nullptr) {
             hint = 0;
             dp = hold ? L.dp : 0.0f;
             K2T_PHASE(0);
-            f = fitAt(R.p + dp, INFINITY);
+            // Under the strict judge only a legal fit is kept (the knot-to-knot
+            // judge fits again when there is none), so its searches are
+            // legality tests: no least-over walk, no quarters, no flat hold.
+            f = fitAt(R.p + dp, cur.strict ? 1.0f + kTol : INFINITY);
+            if (!f.legal && cur.strict && (hold || !canTrim)) return;
             if (!f.legal && !hold && canTrim) {
                 const float dir = (pL > R.p) ? 1.0f : (pL < R.p) ? -1.0f : 0.0f;
                 float lo = 0.0f, hi = std::fmin(c.trim, std::fabs(R.p - pL));
@@ -1019,6 +1060,28 @@ inline int nudge(HKnot* k, int n, const Cfg& c, bool* capped = nullptr) {
                     }
                     f = fh;
                     dp = dir * hi;
+                } else if (cur.strict) {
+                    // The quarters as legality tests: the first legal one is the
+                    // fit (the smallest of the four moves), none is the tier's end.
+                    int ql = 0;
+                    for (int q = 1; q <= 4 && !ql; ++q) {
+                        const float d = dir * 0.25f * static_cast<float>(q) * hi;
+                        K2T_PHASE(30 + q);
+                        const Fit fq = fitAt(R.p + d, 1.0f + kTol);
+                        if (fq.legal) { f = fq; dp = d; ql = q; }
+                    }
+                    if (!ql) return;
+                    if (i == 0 && L.vel != 0.0f) {
+                        float qlo = 0.25f * static_cast<float>(ql - 1) * hi, qhi = 0.25f * static_cast<float>(ql) * hi;
+                        f = fitAt(R.p + dir * qhi, 1.0f + kTol, true);
+                        dp = dir * qhi;
+                        for (int s = 0; s < 16; ++s) {
+                            const float mid = 0.5f * (qlo + qhi);
+                            K2T_PHASE(10 + s);
+                            const Fit fm = fitAt(R.p + dir * mid, 1.0f + kTol, true);
+                            if (fm.legal) { qhi = mid; f = fm; dp = dir * mid; } else { qlo = mid; }
+                        }
+                    }
                 } else {
                     // Constraint: reachable (kin-ay9). The full move is a zero stroke,
                     // illegal while L's angle heads into the span faster than the span
@@ -1075,6 +1138,25 @@ inline int nudge(HKnot* k, int n, const Cfg& c, bool* capped = nullptr) {
             K2T_RETRY();
             search();
             if (!f.legal) { f = fa; dp = da; }
+        }
+        // No fit legal as the engine builds it: the knot-to-knot piece is
+        // fitted instead (the passes answer the build, as before): the strict
+        // judge adds trims, never a piece the render gives up on.
+        if (!f.legal && c.railStop && cur.strict) {
+            cur.strict = false;
+            cur.aEnd = rm.aEnd;
+            cur.aEndTol = rm.aEndTol;
+            K2T_RETRY();
+            search();
+            if (!f.legal && c.railStop && !std::isnan(rm.aEnd)) {
+                const Fit fa = f;
+                const float da = dp;
+                cur.aEnd = NAN;
+                cur.aEndTol = INFINITY;
+                K2T_RETRY();
+                search();
+                if (!f.legal) { f = fa; dp = da; }
+            }
         }
         // Still over (railStop): L's angle is faster than its span can stop.
         // Its cap holds it from the next solve on; the origin's live angle is

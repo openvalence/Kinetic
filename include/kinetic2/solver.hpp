@@ -360,6 +360,20 @@ inline void cornerAt(Solved& o, float aL, float aR, bool from_flat, bool into_fl
                 && 2 * (l_us > h_us ? l_us - h_us + kMinSpanUs : 0) <= tr_us) {
                 use_us = l_us;
                 jr = -aL / (float(l_us) * 1e-6f);
+            } else if (use_us > h_us && h_us > 0) {
+                // A head ending harder than planned lands only past the knot at
+                // jmax, passing the knot still moving. Landing on the knot from
+                // its end reads over jmax by what the head missed its plan by
+                // (under kStepS: match() leaves that much) and leaves a residual
+                // speed under the rest snap: a knot at rest at its time, taken
+                // while the read is within the bar.
+                const float hs = float(h_us) * 1e-6f, jh = -aL / hs, rj = std::fabs(jh) / L.jmax;
+                const State ex = Profile::step(w, jh, hs);
+                if (1.0f + std::fmax(0.0f, rj - 1.0f) * std::fmin(hs, handles::kTick) / handles::kTick <= 1.0f + handles::kTol
+                    && std::fabs(ex.v) <= L.vmax * 1e-4f + L.amax * kStepS) {
+                    use_us = h_us;
+                    jr = jh;
+                }
             }
         }
         const float hk = float(h_us) * 1e-6f;
@@ -382,8 +396,10 @@ inline void cornerAt(Solved& o, float aL, float aR, bool from_flat, bool into_fl
     // starts from it, so the curve has no jump.
     State exit = Profile::step(w, jr, Tu);
     // A ramp into a flat span lands at rest; what is left of v and a is the
-    // microsecond rounding of its length, below what a sample reads.
-    if (into_flat && aR == 0.0f && std::fabs(exit.v) <= L.vmax * 1e-4f && std::fabs(exit.a) <= L.amax * 1e-3f) {
+    // microsecond rounding of its length and what a head that settled within
+    // kStepS of its planned end acceleration leaves a ramp at jmax (at most
+    // amax * kStepS of speed), below what a sample reads.
+    if (into_flat && aR == 0.0f && std::fabs(exit.v) <= L.vmax * 1e-4f + L.amax * kStepS && std::fabs(exit.a) <= L.amax * 1e-3f) {
         exit.v = 0.0f; exit.a = 0.0f;
         ramp.ends_at_rest = true;
     }
@@ -671,7 +687,7 @@ inline constexpr float kSlackStep  = 0.95f;
 // arriving, the engine brakes from the knot.
 template <typename Report>
 inline size_t renderRun(const State& s, uint64_t s_us, const Knot* kn, size_t cnt, const handles::Cfg& c,
-                      Solved* out, size_t base, Report& report, Workspace& ws, uint64_t until_us = 0) {
+                      Solved* out, size_t base, Report& report, Workspace& ws, uint64_t until_us = 0, int warm = 0) {
     K2_STAT(knots, cnt);
     handles::HKnot* k = ws.k;
     uint64_t* te = ws.t_us;
@@ -681,10 +697,19 @@ inline size_t renderRun(const State& s, uint64_t s_us, const Knot* kn, size_t cn
     k[0] = handles::HKnot{};
     k[0].p = s.p; k[0].v = s.v; k[0].has_v = true; k[0].aIn = s.a;
     te[0] = s_us;
+    // warm: the run before passed its knot `warm` (passKnot) and this run
+    // renders the knots after it from that state; their render (shares, caps,
+    // asks and fits) carries over, shifted, instead of starting over.
+    if (warm > 0) {
+        for (int r = 1; r < me; ++r) {
+            k[r] = k[r + warm];
+            for (int x = 0; x < 3; ++x) { ws.last[r][x] = ws.last[r + warm][x]; ws.lastSl[r][x] = ws.lastSl[r + warm][x]; }
+        }
+    }
     for (int r = 1; r < me; ++r) {
         const Knot& K = kn[r - 1];
         te[r] = K.t_us > te[r - 1] + kMinSpanUs ? K.t_us : te[r - 1] + kMinSpanUs;
-        k[r] = handles::HKnot{};
+        if (warm <= 0) k[r] = handles::HKnot{};
         k[r].t = float(te[r] - s_us) * 1e-6f;
         k[r].p = K.p; k[r].v = K.v; k[r].has_v = K.has_v;
     }
@@ -701,7 +726,7 @@ inline size_t renderRun(const State& s, uint64_t s_us, const Knot* kn, size_t cn
         k[me].has_v = true;
     }
     for (int r = 0; r < m; ++r)
-        for (int x = 0; x < 3; ++x) { ws.last[r][x] = INFINITY; ws.ask[r][x] = 0.0f; }
+        for (int x = 0; x < 3; ++x) { if (warm <= 0 || r == 0 || r >= me) ws.last[r][x] = INFINITY; ws.ask[r][x] = 0.0f; }
     K2T_RUN(k, te, m, me, base);
     bool capped = false, rescue = false, early = false;
     for (int pass = 0;; ++pass) {
@@ -843,8 +868,14 @@ inline size_t renderRun(const State& s, uint64_t s_us, const Knot* kn, size_t cn
                     if (std::fabs(o.ramp.s0.v) / c.lim.vmax >= pr.v && std::fabs(e.v) / c.lim.vmax < pr.v) resid |= 1u;
                     if (std::fabs(o.ramp.s0.a) / c.lim.amax >= pr.a && std::fabs(e.a) / c.lim.amax < pr.a) resid |= 2u;
                 }
-                tighten(r, pr, true, resid);
-                tighten(r + 1, pr, false, resid);
+                // A ramp's jerk is exact, never read under by the u sampling
+                // a built piece is judged at: within the bar it asks nothing
+                // (a landing on a flat knot from a head that ends within
+                // kStepS of its plan reads a hair over jmax).
+                handles::Over pa = pr;
+                if (pa.j <= 1.0f + handles::kTol) pa.j = 0.0f;
+                tighten(r, pa, true, resid);
+                tighten(r + 1, pa, false, resid);
             }
             // A run's end starts a profile: the engine's brake, a HARD move or a
             // chase from its state, which must stop inside the ceilings and the
@@ -1072,6 +1103,7 @@ inline size_t solveWindow(const State& origin, uint64_t origin_us, const Knot* k
     };
     auto inWindow = [&](const Knot& k) { Knot h = k; h.p = std::fmin(1.0f, std::fmax(0.0f, k.p)); return h; };
     bool handoff = false;   // the run before ended at a knot passKnot passed
+    int warm = 0;           // the knots the run before solved, the last of them passed
     while (i < n) {
         if (knots[i].sample || junctionOf(knots[i]) == Junction::Hard) handoff = false;
         if (knots[i].sample && !knots[i].has_v) {
@@ -1117,16 +1149,17 @@ inline size_t solveWindow(const State& origin, uint64_t origin_us, const Knot* k
                 if (!(k == AnomalyKind::KnotTrimmed && moved(idx))) report(k, idx, t, knots[idx].p, d);
             };
             const State from = s;
-            j = i + renderRun(s, s_us, kc, j - i, c, out + i, i, rep, ws, j == n ? until_us : 0);
+            j = i + renderRun(s, s_us, kc, j - i, c, out + i, i, rep, ws, j == n ? until_us : 0, handoff ? warm : 0);
             for (size_t r = i; r < j; ++r) if (moved(r)) shareOf(r, i, from);
         } else {
-            j = i + renderRun(s, s_us, knots + i, j - i, c, out + i, i, report, ws, j == n ? until_us : 0);
+            j = i + renderRun(s, s_us, knots + i, j - i, c, out + i, i, report, ws, j == n ? until_us : 0, handoff ? warm : 0);
         }
         // A run from a passed knot starts where that knot was passed: its first
         // knot passed off its authored position (lying flat on the pass, or a
         // corner ramp from it) is trimmed toward its predecessor and reported.
         if (handoff && !out[i].hard && out[i].share == 1.0f && std::fabs(out[i].knot_p - knots[i].p) > kKnotTol) shareOf(i, i - 1, s);
         handoff = j < asked && out[j - 1].hard;
+        warm = int(j - i);
         s = State{out[j - 1].p, out[j - 1].v, out[j - 1].a};
         s_us = out[j - 1].t_us;
         i = j;

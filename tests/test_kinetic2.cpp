@@ -18,7 +18,7 @@
 #include "kinetic2/engine.hpp"
 
 #ifndef KINETIC2_FINGERPRINT
-#define KINETIC2_FINGERPRINT 0xb43b8ddce5ab576bull   // accepted 2026-10-22 (kin-f0yr change 3): built start-corrected pieces judged at their exact peaks; was 0xc7482d96f374ecf0
+#define KINETIC2_FINGERPRINT 0x407e61e0916f001full   // 2026-10-30 (kin-1h7q): the render fits a piece against the ceilings its corner ramps' room tightens; was 0xb43b8ddce5ab576b (accepted 2026-10-22, kin-f0yr change 3)
 #endif
 
 using namespace kinetic2;
@@ -2561,7 +2561,10 @@ TEST_CASE("a sawtooth rise from rest over the speed ceiling renders on time with
     // trim-then-reach case above forbids. Operator ruling owed (kin-y6e).
     CHECK(at_peak > 300);
     CHECK(at_peak <= 400);
-    CHECK(p_peak <= 0.7192f + 3e-3f);   // its authored angle falls: the crest lies just before it
+    // Its authored angle falls: the crest lies just before it. The render that
+    // fits the top against its corner ramps' room keeps the top at 0.693 (was
+    // 0.615) and the crest 4.8e-3 above the knot (was 2.1e-3), kin-1h7q.
+    CHECK(p_peak <= 0.7192f + 6e-3f);
     // The fall's knots are reachable from the trimmed top: they never move.
     CHECK(std::fabs(p800 - 0.4885f) <= 1e-3f);
 }
