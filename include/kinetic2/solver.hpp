@@ -687,7 +687,7 @@ inline constexpr float kSlackStep  = 0.95f;
 // arriving, the engine brakes from the knot.
 template <typename Report>
 inline size_t renderRun(const State& s, uint64_t s_us, const Knot* kn, size_t cnt, const handles::Cfg& c,
-                      Solved* out, size_t base, Report& report, Workspace& ws, uint64_t until_us = 0) {
+                      Solved* out, size_t base, Report& report, Workspace& ws, uint64_t until_us = 0, int warm = 0) {
     K2_STAT(knots, cnt);
     handles::HKnot* k = ws.k;
     uint64_t* te = ws.t_us;
@@ -697,10 +697,19 @@ inline size_t renderRun(const State& s, uint64_t s_us, const Knot* kn, size_t cn
     k[0] = handles::HKnot{};
     k[0].p = s.p; k[0].v = s.v; k[0].has_v = true; k[0].aIn = s.a;
     te[0] = s_us;
+    // warm: the run before passed its knot `warm` (passKnot) and this run
+    // renders the knots after it from that state; their render (shares, caps,
+    // asks and fits) carries over, shifted, instead of starting over.
+    if (warm > 0) {
+        for (int r = 1; r < me; ++r) {
+            k[r] = k[r + warm];
+            for (int x = 0; x < 3; ++x) { ws.last[r][x] = ws.last[r + warm][x]; ws.lastSl[r][x] = ws.lastSl[r + warm][x]; }
+        }
+    }
     for (int r = 1; r < me; ++r) {
         const Knot& K = kn[r - 1];
         te[r] = K.t_us > te[r - 1] + kMinSpanUs ? K.t_us : te[r - 1] + kMinSpanUs;
-        k[r] = handles::HKnot{};
+        if (warm <= 0) k[r] = handles::HKnot{};
         k[r].t = float(te[r] - s_us) * 1e-6f;
         k[r].p = K.p; k[r].v = K.v; k[r].has_v = K.has_v;
     }
@@ -717,7 +726,7 @@ inline size_t renderRun(const State& s, uint64_t s_us, const Knot* kn, size_t cn
         k[me].has_v = true;
     }
     for (int r = 0; r < m; ++r)
-        for (int x = 0; x < 3; ++x) { ws.last[r][x] = INFINITY; ws.ask[r][x] = 0.0f; }
+        for (int x = 0; x < 3; ++x) { if (warm <= 0 || r == 0 || r >= me) ws.last[r][x] = INFINITY; ws.ask[r][x] = 0.0f; }
     K2T_RUN(k, te, m, me, base);
     bool capped = false, rescue = false, early = false;
     for (int pass = 0;; ++pass) {
@@ -1094,6 +1103,7 @@ inline size_t solveWindow(const State& origin, uint64_t origin_us, const Knot* k
     };
     auto inWindow = [&](const Knot& k) { Knot h = k; h.p = std::fmin(1.0f, std::fmax(0.0f, k.p)); return h; };
     bool handoff = false;   // the run before ended at a knot passKnot passed
+    int warm = 0;           // the knots the run before solved, the last of them passed
     while (i < n) {
         if (knots[i].sample || junctionOf(knots[i]) == Junction::Hard) handoff = false;
         if (knots[i].sample && !knots[i].has_v) {
@@ -1139,16 +1149,17 @@ inline size_t solveWindow(const State& origin, uint64_t origin_us, const Knot* k
                 if (!(k == AnomalyKind::KnotTrimmed && moved(idx))) report(k, idx, t, knots[idx].p, d);
             };
             const State from = s;
-            j = i + renderRun(s, s_us, kc, j - i, c, out + i, i, rep, ws, j == n ? until_us : 0);
+            j = i + renderRun(s, s_us, kc, j - i, c, out + i, i, rep, ws, j == n ? until_us : 0, handoff ? warm : 0);
             for (size_t r = i; r < j; ++r) if (moved(r)) shareOf(r, i, from);
         } else {
-            j = i + renderRun(s, s_us, knots + i, j - i, c, out + i, i, report, ws, j == n ? until_us : 0);
+            j = i + renderRun(s, s_us, knots + i, j - i, c, out + i, i, report, ws, j == n ? until_us : 0, handoff ? warm : 0);
         }
         // A run from a passed knot starts where that knot was passed: its first
         // knot passed off its authored position (lying flat on the pass, or a
         // corner ramp from it) is trimmed toward its predecessor and reported.
         if (handoff && !out[i].hard && out[i].share == 1.0f && std::fabs(out[i].knot_p - knots[i].p) > kKnotTol) shareOf(i, i - 1, s);
         handoff = j < asked && out[j - 1].hard;
+        warm = int(j - i);
         s = State{out[j - 1].p, out[j - 1].v, out[j - 1].a};
         s_us = out[j - 1].t_us;
         i = j;
