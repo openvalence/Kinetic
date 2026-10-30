@@ -837,6 +837,22 @@ inline Fit fitPiece(const HKnot& L, const HKnot& R, float pL, float pR, const Cf
     cs.lim.jmax *= R.slack[2];
     Fit best;
     best.o = INFINITY;
+    // A legality test (bound at the tolerance) of a piece no length factor
+    // makes legal is decided without a judge: any motion's peak speed is at
+    // least its mean |D| / T, and its peak acceleration at least the mean
+    // |s1 - s0| / T and 4 |D - (s0 + s1) T / 2| / T^2 - |s1 - s0| / T (the
+    // bang-bang bound with the end velocities' trapezoid taken out). Judged a
+    // percent past the bar, so a judge reading a peak under its true value
+    // never disagrees; the walk it skips found every factor over (its first
+    // legal factor is the same: none).
+    if (bound <= 1.0f + kTol) {
+        const float T = R.t - L.t, D = pR - pL, bar = (1.0f + kTol) * 1.01f;
+        const float dv = std::fabs(R.vel - L.vel) / T, dp = 4.0f * std::fabs(D - 0.5f * (L.vel + R.vel) * T) / (T * T);
+        if (std::fabs(D) / T > cs.lim.vmax * bar || std::fmax(dv, dp - dv) > cs.lim.amax * bar) {
+            best.o = 2.0f * bar;
+            return best;
+        }
+    }
     // Which side of 1 can help, read at k = 1: a speed or window excess wants
     // shorter handles, an acceleration or jerk excess longer ones; the room
     // (a corner ramp's fit) and both at once keep the full walk. The order is
