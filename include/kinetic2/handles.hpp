@@ -630,12 +630,28 @@ inline void band(const HKnot& m, float& lo, float& hi) {
     if (m.dIn < 0.0f) { lo = -b; hi = 0.0f; } else { lo = 0.0f; hi = b; }
 }
 
+// The fastest angle at one end of a piece that leaves no felt speed dip inside
+// it, given the angle s at its other end; every speed is along the stroke's
+// sign. A cubic Hermite of chord c dips inside iff 2 s0 + s1 > 3c and
+// s0 + 2 s1 > 3c (the band keeps position monotone, never speed); the bound
+// reads c as (1 + kDipSlack) c, so a dip it lets through is at most 1.5 x
+// kDipSlack of the chord speed (scanned over the band). A piece slower than
+// the chords on both sides of it keeps its dip: the script asks for it.
+// Lengths of a third: a solve's lengths before the ceilings.
+inline constexpr float kDipSlack = 0.1f;
+inline float dipBound(float s, float chord, float before, float after) {
+    if (before > chord && after > chord) return INFINITY;
+    const float c3 = 3.0f * (1.0f + kDipSlack) * chord;
+    return std::fmax((c3 - s) * 0.5f, c3 - 2.0f * s);
+}
+
 // ---- the solve: angles and lengths before the ceilings --------------------------
 // An authored angle (has_v) is kept; every angle is held to +-vmax before any
 // length is tried. G2 sweeps: a through point solves its angle in closed form
-// (aEnd of the left piece and aStart of the right are both linear in it), a
-// crest or hold edge under smooth its lengths (ratio matched, product a
-// ninth), its angle held at zero.
+// (aEnd of the left piece and aStart of the right are both linear in it), held
+// to the band and to dipBound on both sides (kin-mauo: there the knot is G1 and
+// the solver rounds its acceleration step), a crest or hold edge under smooth
+// its lengths (ratio matched, product a ninth), its angle held at zero.
 inline void solveStyle(HKnot* k, int n, const Cfg& c, bool withDp, bool smooth) {
     classify(k, n, c, withDp);
     for (int i = 0; i < n; ++i) {
@@ -667,7 +683,12 @@ inline void solveStyle(HKnot* k, int n, const Cfg& c, bool withDp, bool smooth) 
                 const float AR = cR * (DR - R.vel * R.lIn * TR), BR = -cR * TR * (1.0f - R.lIn);
                 float lo, hi;
                 band(m, lo, hi);
-                m.vel = capV(m, shareV(m, clampV(std::fmin(hi, std::fmax(lo, (AR - AL) / (BL - BR))), c), c));
+                float g = std::fmin(hi, std::fmax(lo, (AR - AL) / (BL - BR)));
+                const float sg = m.dIn < 0.0f ? -1.0f : 1.0f;
+                const float u = std::fmin(dipBound(sg * L.vel, sg * m.dIn, sg * L.dIn, sg * m.dOut),
+                                          dipBound(sg * R.vel, sg * m.dOut, sg * m.dIn, sg * R.dOut));
+                if (u > 0.0f) g = sg * std::fmin(sg * g, u);
+                m.vel = capV(m, shareV(m, clampV(g, c), c));
                 K2T_SWEEP(s, i, AL, BL, AR, BR, lo, hi, m.vel);
             } else if (m.cls != KnotClass::Through) {
                 const float XL = 2.0f / (3.0f * TL * TL) * (-DL + m.vel * TL * (1.0f - L.lOut) + L.vel * L.lOut * TL);
