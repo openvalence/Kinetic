@@ -858,8 +858,8 @@ std::vector<size_t> periodsOf(const std::vector<float>& osc, size_t from) {
     for (size_t k = 1; k < up.size(); ++k) d.push_back(up[k] - up[k - 1]);
     return d;
 }
-OscParams oscAt(float f, float a, OscShape sh = OscShape::Sine, float crest = 0.0f, float trough = 0.0f) {
-    OscParams p; p.enabled = true; p.frequency = f; p.amplitude = a; p.shape = sh; p.dwell_crest = crest; p.dwell_trough = trough;
+OscParams oscAt(float f, float a, float crest = 0.0f, float trough = 0.0f) {
+    OscParams p; p.enabled = true; p.frequency = f; p.amplitude = a; p.dwell_crest = crest; p.dwell_trough = trough;
     return p;
 }
 // The hub's input set on a 500 mm window: 1200 mm/s, 1e5 mm/s2, 2e7 mm/s3.
@@ -913,70 +913,45 @@ TEST_CASE("oscillator over planned strokes: the executed sum keeps every ceiling
         for (uint64_t t = stroke * kMs; t <= 2000 * kMs; t += stroke * kMs, ++k) REQUIRE(e.submit(knotAt(t, k % 2 ? 0.1f : 0.9f), 0));
         const auto plan = planOf(e, 2800);
         const Peaks own = fdPeaks(std::vector<float>(plan.begin() + 2, plan.begin() + 2400));
-        for (const OscShape sh : {OscShape::Sine, OscShape::Square, OscShape::Saw, OscShape::SawReverse}) {
-            for (const float f : {2.0f, 5.0f, 10.0f, 20.0f, 50.0f, 100.0f}) {
-                CAPTURE(stroke); CAPTURE(int(sh)); CAPTURE(f);
-                Osc o; o.set(oscAt(f, 0.03f, sh));
-                const auto r = oscRun(o, kHubSet, plan, 2400);
-                const Peaks pk = fdPeaks(r.sum);
-                CHECK(pk.v <= std::max(kHubSet.vmax, own.v) + kFdV);
-                CHECK(pk.a <= std::max(kHubSet.amax, own.a) + kFdA);
-                CHECK(pk.j <= std::max(kHubSet.jmax, own.j) + kFdJ);
-                CHECK(pk.lo >= 0.0f); CHECK(pk.hi <= 1.0f);
-                // It rides the slow strokes, and the rest after them.
-                if (stroke == 800) CHECK(*std::max_element(r.eff.begin(), r.eff.end()) > 0.0f);
-            }
+        for (const float f : {2.0f, 5.0f, 10.0f, 20.0f, 50.0f, 100.0f}) {
+            CAPTURE(stroke); CAPTURE(f);
+            Osc o; o.set(oscAt(f, 0.03f));
+            const auto r = oscRun(o, kHubSet, plan, 2400);
+            const Peaks pk = fdPeaks(r.sum);
+            CHECK(pk.v <= std::max(kHubSet.vmax, own.v) + kFdV);
+            CHECK(pk.a <= std::max(kHubSet.amax, own.a) + kFdA);
+            CHECK(pk.j <= std::max(kHubSet.jmax, own.j) + kFdJ);
+            CHECK(pk.lo >= 0.0f); CHECK(pk.hi <= 1.0f);
+            // It rides the slow strokes, and the rest after them.
+            if (stroke == 800) CHECK(*std::max_element(r.eff.begin(), r.eff.end()) > 0.0f);
         }
     }
 }
 
 TEST_CASE("oscillator: never leaves the window; the edge bounds the amplitude and never cuts the wave") {
     const Limits L{5.0f, 3000.0f, 3e7f};   // ceilings far off: the window binds
-    for (const OscShape sh : {OscShape::Sine, OscShape::Saw, OscShape::SawReverse}) {
-        CAPTURE(int(sh));
-        Osc o; o.set(oscAt(3.0f, 0.2f, sh));
-        const auto r = oscRun(o, L, restPlan(0.05f, 1700), 1400);   // 0.05 from the low edge
-        const Peaks pk = fdPeaks(r.sum);
-        CHECK(pk.lo >= 0.0f);
-        CHECK(o.amplitudeEffective() <= 0.05f);
-        CHECK(o.amplitudeEffective() > 0.04f);
-        CHECK(o.shaped());
-        // Bounded, not cut: the swing is the effective amplitude both ways
-        // (a saw's flyback overshoot is inside its normalized peak).
-        const Peaks late = fdPeaks(std::vector<float>(r.sum.begin() + 600, r.sum.end()));
-        CHECK(late.hi - 0.05f == doctest::Approx(0.05f - late.lo).epsilon(0.02));
-    }
+    Osc o; o.set(oscAt(3.0f, 0.2f));
+    const auto r = oscRun(o, L, restPlan(0.05f, 1700), 1400);   // 0.05 from the low edge
+    const Peaks pk = fdPeaks(r.sum);
+    CHECK(pk.lo >= 0.0f);
+    CHECK(o.amplitudeEffective() <= 0.05f);
+    CHECK(o.amplitudeEffective() > 0.04f);
+    CHECK(o.shaped());
+    // Bounded, not cut: the swing is the effective amplitude both ways.
+    const Peaks late = fdPeaks(std::vector<float>(r.sum.begin() + 600, r.sum.end()));
+    CHECK(late.hi - 0.05f == doctest::Approx(0.05f - late.lo).epsilon(0.02));
 }
 
-TEST_CASE("oscillator: dwells stretch the period and hold the extremes; the saw shapes ignore them") {
+TEST_CASE("oscillator: dwells stretch the period and hold the extremes") {
     const Limits L{5.0f, 300.0f, 300000.0f};
-    for (const OscShape sh : {OscShape::Sine, OscShape::Square, OscShape::Saw, OscShape::SawReverse}) {
-        CAPTURE(int(sh));
-        Osc o; o.set(oscAt(4.0f, 0.02f, sh, 0.3f));
-        const auto r = oscRun(o, L, restPlan(0.5f, 3100), 2800);
-        const bool saw = sh == OscShape::Saw || sh == OscShape::SawReverse;
-        // (1 + 0.3) / 4 Hz = 325 ms; a saw keeps 250.
-        for (const size_t d : periodsOf(r.osc, 600)) CHECK(d == doctest::Approx(saw ? 250 : 325).epsilon(0.01));
-        if (saw) continue;
-        const float e = o.amplitudeEffective();
-        size_t at = 0;
-        for (size_t i = 650; i < 650 + 4 * 325; ++i) if (r.osc[i] > e * 0.999f) ++at;
-        CHECK(float(at) / (4.0f * 325.0f) >= 0.3f / 1.3f * 0.95f);
-    }
-}
-
-TEST_CASE("oscillator: a square with dwells is a pulse") {
-    const Limits L{5.0f, 300.0f, 3e7f};
-    auto duty = [&](float crest, float trough) {
-        Osc o; o.set(oscAt(5.0f, 0.02f, OscShape::Square, crest, trough));
-        const auto r = oscRun(o, L, restPlan(0.5f, 3500), 3200);
-        size_t hi = 0;
-        for (size_t i = 800; i < 3198; ++i) if (r.osc[i] > 0.0f) ++hi;
-        return float(hi) / float(3198 - 800);
-    };
-    CHECK(duty(0.0f, 0.0f) == doctest::Approx(0.5f).epsilon(0.02));
-    CHECK(duty(0.0f, 1.0f) == doctest::Approx(0.25f).epsilon(0.04));   // half of a doubled period
-    CHECK(duty(1.0f, 0.0f) == doctest::Approx(0.75f).epsilon(0.02));
+    Osc o; o.set(oscAt(4.0f, 0.02f, 0.3f));
+    const auto r = oscRun(o, L, restPlan(0.5f, 3100), 2800);
+    // (1 + 0.3) / 4 Hz = 325 ms.
+    for (const size_t d : periodsOf(r.osc, 600)) CHECK(d == doctest::Approx(325).epsilon(0.01));
+    const float e = o.amplitudeEffective();
+    size_t at = 0;
+    for (size_t i = 650; i < 650 + 4 * 325; ++i) if (r.osc[i] > e * 0.999f) ++at;
+    CHECK(float(at) / (4.0f * 325.0f) >= 0.3f / 1.3f * 0.95f);
 }
 
 TEST_CASE("oscillator: a new frequency fades out, latches at rest and fades in from the trough") {

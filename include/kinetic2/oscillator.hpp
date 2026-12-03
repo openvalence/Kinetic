@@ -14,9 +14,9 @@
 //   arrives. Proven while the plan and the drive inside the look-ahead do not
 //   change; a plan changed with less notice than a fade (a PAUSE brake, a knot
 //   landing inside the look-ahead) can exceed a ceiling until the fade ends.
-// - The window bounds the amplitude and never cuts the waveform: every shape
+// - The window bounds the amplitude and never cuts the waveform: the sine
 //   is normalized to a peak of exactly 1.
-// - Fixed (the default): frequency, shape and dwells change only at rest: a
+// - Fixed (the default): frequency and dwells change only at rest: a
 //   change fades the oscillation out, latches, and fades it in from the
 //   trough. Amplitude changes ride the envelope.
 // - Driven (OscParams::driven; SPEC 9.7 drives, the osc.drive stream): a plain
@@ -48,14 +48,10 @@
 
 namespace kinetic2 {
 
-// The registry's osc_shapes numbers (Valence registry.yaml): never renumber.
-enum class OscShape : uint8_t { Sine = 0, Square = 1, Saw = 2, SawReverse = 3 };
-
 struct OscParams {
     bool     enabled      = false;
     float    frequency    = 1.0f;   // Hz: the moving part of one cycle takes 1 / frequency
     float    amplitude    = 0.0f;   // window units, peak (half the swing)
-    OscShape shape        = OscShape::Sine;
     float    dwell_crest  = 0.0f;   // share of the moving cycle held at the crest
     float    dwell_trough = 0.0f;   // share of the moving cycle held at the trough
     bool     driven       = false;  // frequency and amplitude from drive(), a plain sine: the four above unused
@@ -96,7 +92,7 @@ public:
 
     const OscParams& params() const { return _want; }
     // Takes effect at the next render(): amplitude through the envelope,
-    // frequency, shape, dwells and driven through a fade to rest.
+    // frequency, dwells and driven through a fade to rest.
     void set(const OscParams& p) {
         _want = p;
         if (!(_want.frequency > 0.0f)) _want.frequency = 0.0f;
@@ -177,7 +173,7 @@ public:
 
         const bool zero = hold || !_want.enabled || (!_want.driven && !(_want.frequency > 0.0f));
         if (quiet()) {
-            // At rest: a new frequency, shape or dwell latches, and a shed
+            // At rest: a new frequency or dwell latches, and a shed
             // oscillation starts its next period at the trough.
             if (!_latched || !sameShape(_on, _want)) {
                 _on = _want;
@@ -312,7 +308,7 @@ public:
         const float d = dphi(dt);
         // The plain sine by rotation, one cos and sin a call rather than one a
         // sample: the trig is most of a render on a core without a fast libm.
-        const bool sine = _on.shape == OscShape::Sine && !dwells();
+        const bool sine = !dwells();
         float c = std::cos(2.0f * kPi * _phase), sn = std::sin(2.0f * kPi * _phase);
         const float cd = std::cos(2.0f * kPi * d), sd = std::sin(2.0f * kPi * d);
         for (size_t j = 0; j < n; ++j) {
@@ -336,7 +332,7 @@ private:
     static float frac(float x) { return x - std::floor(x); }
     static bool sameShape(const OscParams& a, const OscParams& b) {
         if (a.driven || b.driven) return a.driven == b.driven;
-        return a.frequency == b.frequency && a.shape == b.shape && a.dwell_crest == b.dwell_crest &&
+        return a.frequency == b.frequency && a.dwell_crest == b.dwell_crest &&
                a.dwell_trough == b.dwell_trough;
     }
     bool quiet() const {
@@ -412,9 +408,7 @@ private:
         }
     }
 
-    // A saw has no rest at its extremes to hold (its ramp arrives moving), so
-    // the saw shapes ignore the dwells: a constraint of the shape.
-    bool dwells() const { return _on.shape != OscShape::Saw && _on.shape != OscShape::SawReverse && (_on.dwell_crest > 0.0f || _on.dwell_trough > 0.0f); }
+    bool dwells() const { return (_on.dwell_crest > 0.0f || _on.dwell_trough > 0.0f); }
     float periodShare() const { return dwells() ? 1.0f + _on.dwell_crest + _on.dwell_trough : 1.0f; }
 
     // Peaks of |u|, |du|, |ddu|, |dddu| over one period, measured on a fine
@@ -442,26 +436,6 @@ private:
         _pk_dj = std::fmax(1e-6f, pj * _scale);
     }
 
-    // A quintic Hermite on x in 0..1 from (p0, m0, k0) to (p1, m1, k1): the
-    // value and three derivatives with respect to x.
-    static void hermite5(float x, float p0, float m0, float k0, float p1, float m1, float k1,
-                         float& v, float& dv, float& ddv, float& dddv) {
-        x = std::fmin(1.0f, std::fmax(0.0f, x));
-        const float c0 = p0, c1 = m0, c2 = 0.5f * k0;
-        const float c3 = 10.0f * (p1 - p0) - 6.0f * m0 - 4.0f * m1 - 1.5f * k0 + 0.5f * k1;
-        const float c4 = -15.0f * (p1 - p0) + 8.0f * m0 + 7.0f * m1 + 1.5f * k0 - k1;
-        const float c5 = 6.0f * (p1 - p0) - 3.0f * (m0 + m1) - 0.5f * (k0 - k1);
-        const float x2 = x * x, x3 = x2 * x, x4 = x3 * x, x5 = x4 * x;
-        v = c0 + c1 * x + c2 * x2 + c3 * x3 + c4 * x4 + c5 * x5;
-        dv = c1 + 2.0f * c2 * x + 3.0f * c3 * x2 + 4.0f * c4 * x3 + 5.0f * c5 * x4;
-        ddv = 2.0f * c2 + 6.0f * c3 * x + 12.0f * c4 * x2 + 20.0f * c5 * x3;
-        dddv = 6.0f * c3 + 24.0f * c4 * x + 60.0f * c5 * x2;
-    }
-
-    // Ramp share of a period for the band-limited shapes: a square edge or a
-    // saw flyback takes this share of the period, as a quintic.
-    static constexpr float kRamp = 0.15f;
-
     // Quintic rest-to-rest smoothstep s(x) on 0..1 and its derivatives.
     static void smooth(float x, float& s, float& ds, float& dds, float& ddds) {
         x = std::fmin(1.0f, std::fmax(0.0f, x));
@@ -487,57 +461,23 @@ private:
         else if (ph < m + dc) t = (ph - dc) / m;
         else { u = -1.0f; du = ddu = dddu = 0.0f; return; }
         const float ang = 2.0f * kPi * t;
-        switch (_on.shape) {
-            case OscShape::Sine: {
-                if (dwells()) {
-                    // A held extreme must be reached at rest in acceleration, which a
-                    // sine never is: with a dwell the halves are rest-to-rest quintics.
-                    float sv, ds, dds, ddds;
-                    const float k = 1.0f / kPi;   // a half cycle is pi of angle
-                    if (t < 0.5f) { smooth(2.0f * t, sv, ds, dds, ddds); u = -1.0f + 2.0f * sv; du = 2.0f * ds * k; ddu = 2.0f * dds * k * k; dddu = 2.0f * ddds * k * k * k; }
-                    else { smooth(2.0f * t - 1.0f, sv, ds, dds, ddds); u = 1.0f - 2.0f * sv; du = -2.0f * ds * k; ddu = -2.0f * dds * k * k; dddu = -2.0f * ddds * k * k * k; }
-                    return;
-                }
-                // -cos so the cycle starts at the trough and rises to the crest at t = 0.5.
-                u = -std::cos(ang); du = std::sin(ang); ddu = std::cos(ang); dddu = -std::sin(ang);
-                return;
-            }
-            case OscShape::Square: {
-                // Edges at t = 0 (rising) and t = 0.5 (falling), each a quintic of share kRamp.
-                float s, ds, dds, ddds;
-                const float r = kRamp;
-                if (t < r) { smooth(t / r, s, ds, dds, ddds); u = -1.0f + 2.0f * s; const float k = 1.0f / (2.0f * kPi * r); du = 2.0f * ds * k; ddu = 2.0f * dds * k * k; dddu = 2.0f * ddds * k * k * k; }
-                else if (t < 0.5f) { u = 1.0f; du = ddu = dddu = 0.0f; }
-                else if (t < 0.5f + r) { smooth((t - 0.5f) / r, s, ds, dds, ddds); u = 1.0f - 2.0f * s; const float k = 1.0f / (2.0f * kPi * r); du = -2.0f * ds * k; ddu = -2.0f * dds * k * k; dddu = -2.0f * ddds * k * k * k; }
-                else { u = -1.0f; du = ddu = dddu = 0.0f; }
-                return;
-            }
-            case OscShape::Saw:
-            case OscShape::SawReverse: {
-                // Saw: a linear rise over (1 - r) of the cycle, then a quintic flyback of share r
-                // that keeps the ramp's slope at both ends (it overshoots, which _scale absorbs).
-                // SawReverse mirrors it in time.
-                const float r = kRamp;
-                const float tt = _on.shape == OscShape::Saw ? t : 1.0f - t;
-                const float sgn = _on.shape == OscShape::Saw ? 1.0f : -1.0f;
-                const float slope = 2.0f / (1.0f - r);   // du/dt on the linear part
-                if (tt < 1.0f - r) { u = -1.0f + 2.0f * tt / (1.0f - r); du = sgn * slope / (2.0f * kPi); ddu = dddu = 0.0f; }
-                else {
-                    float v, dv, ddv, dddv;
-                    hermite5((tt - (1.0f - r)) / r, 1.0f, slope * r, 0.0f, -1.0f, slope * r, 0.0f, v, dv, ddv, dddv);
-                    const float k = 1.0f / (2.0f * kPi * r);
-                    u = v; du = sgn * dv * k; ddu = ddv * k * k; dddu = sgn * dddv * k * k * k;
-                }
-                return;
-            }
+        if (dwells()) {
+            // A held extreme must be reached at rest in acceleration, which a
+            // sine never is: with a dwell the halves are rest-to-rest quintics.
+            float sv, ds, dds, ddds;
+            const float k = 1.0f / kPi;   // a half cycle is pi of angle
+            if (t < 0.5f) { smooth(2.0f * t, sv, ds, dds, ddds); u = -1.0f + 2.0f * sv; du = 2.0f * ds * k; ddu = 2.0f * dds * k * k; dddu = 2.0f * ddds * k * k * k; }
+            else { smooth(2.0f * t - 1.0f, sv, ds, dds, ddds); u = 1.0f - 2.0f * sv; du = -2.0f * ds * k; ddu = -2.0f * dds * k * k; dddu = -2.0f * ddds * k * k * k; }
+            return;
         }
-        u = du = ddu = dddu = 0.0f;
+        // -cos so the cycle starts at the trough and rises to the crest at t = 0.5.
+        u = -std::cos(ang); du = std::sin(ang); ddu = std::cos(ang); dddu = -std::sin(ang);
     }
 
     OscParams _want{};   // as set()
     OscParams _on{};     // as latched: what renders
     bool      _latched = false;
-    float     _scale = 1.0f;   // 1 / the shape's peak |u|
+    float     _scale = 1.0f;   // 1 / the waveform's peak |u|
     float     _pk_dv = 1.0f, _pk_da = 1.0f, _pk_dj = 1.0f;
     float     _phase = 0.0f;   // at the head
     uint64_t  _head_us = 0;
