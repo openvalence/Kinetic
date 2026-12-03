@@ -176,12 +176,13 @@ struct Profile {
     // - Unable to stop short of the target (already past it, or too fast):
     //   brake() to rest past it, then the same from rest back to it.
     // - Time to spare: from rest the carriage holds, then launches, landing
-    //   exactly at at_least; moving, the cruise is slowed to take at_least,
-    //   and when no cruise takes that long it lands early and rests there.
+    //   exactly at at_least (launch: it launches at once, as when moving);
+    //   moving, the cruise is slowed to take at_least, and when no cruise
+    //   takes that long it lands early and rests there.
     // At most 12 phases: a 4-phase brake, a hold, a 3-phase launch from rest,
     // the cruise and a 3-phase stop. A full profile returns n = -1.
     static Profile point(const State& entry, float target, uint64_t start_us, const Limits& L, float at_least = 0.0f,
-                         float* fastest = nullptr) {
+                         float* fastest = nullptr, bool launch = false) {
         const State s = startOf(entry, L);
         Profile pr; pr.start_us = start_us; pr.s0 = s;
         float need = 0.0f;
@@ -195,10 +196,10 @@ struct Profile {
                 for (int i = 0; i < stop.n; ++i) ok = ok && pr.add(stop.dt[i], stop.jerk[i]);
                 const float t0 = stop.duration();
                 float rest = 0.0f;
-                ok = ok && reach(pr, State{se.p, 0.0f, 0.0f}, target, L, at_least - t0, rest);
+                ok = ok && reach(pr, State{se.p, 0.0f, 0.0f}, target, L, at_least - t0, rest, launch);
                 need = t0 + rest;
             } else {
-                ok = reach(pr, s, target, L, at_least, need);
+                ok = reach(pr, s, target, L, at_least, need, launch);
             }
             if (!ok) pr.n = -1;
         }
@@ -208,7 +209,8 @@ struct Profile {
 
     // point() without the overshoot: the fastest stop from s does not pass
     // the target. Appends the phases; false when they do not fit.
-    static bool reach(Profile& pr, const State& s, float target, const Limits& L, float at_least, float& fastest) {
+    static bool reach(Profile& pr, const State& s, float target, const Limits& L, float at_least, float& fastest,
+                      bool launch = false) {
         const float dir = target >= s.p ? 1.0f : -1.0f;
         const float u = dir * s.v, b = dir * s.a, D = dir * (target - s.p);
         const bool at_rest = s.v == 0.0f && s.a == 0.0f;
@@ -239,7 +241,7 @@ struct Profile {
         fastest = tr.duration() + tc + st.duration();
         float hold = 0.0f;
         if (at_least > fastest) {
-            if (at_rest) hold = at_least - fastest;
+            if (at_rest && !launch) hold = at_least - fastest;
             else {
                 // The highest cruise speed that still takes at_least.
                 float lo = 0.0f, hi = w;

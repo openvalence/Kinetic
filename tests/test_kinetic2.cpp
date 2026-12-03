@@ -510,6 +510,41 @@ TEST_CASE("a sample stream renders one behind and never overshoots a dead stop")
     CHECK(pk.a <= cfg.limits.amax * 1.001f);
 }
 
+TEST_CASE("a sample stream renders paced to its cadence, near the sender's speed (kin-41e)") {
+    // The bench measurement: a 0.8 Hz, 35 mm sine as 50 Hz samples at the
+    // grant's 61 ms latency, input set 1200 mm/s, 1e5 mm/s^2, 2e7 mm/s^3 on a
+    // 200 mm window. The trap: chased as the fastest move to rest per sample
+    // it peaks at 395 mm/s here (529 on the bench) against the sine's 176, a
+    // burst and a rest every 20 ms.
+    const float mm = 1.0f / 200.0f, amp = 35.0f * mm, w = 2.0f * 3.14159265f * 0.8f;
+    Config cfg; cfg.limits = {1200.0f * mm, 1e5f * mm, 2e7f * mm};
+    Engine<> e(cfg, 0.5f);
+    const uint64_t dt = 20 * kMs;
+    float v_peak = 0.0f, a_peak = 0.0f, lo = 1.0f, hi = 0.0f, dips = 0.0f, lag_ms = 0.0f;
+    State prev{};
+    for (uint64_t t = 0; t < 4000 * kMs; t += kMs) {
+        if (t % dt == 0) REQUIRE(e.submit(knotFromSample(0.5f + amp * std::sin(w * float(t) * 1e-6f), t, 61 * kMs), t));
+        const State s = e.stateAt(0, t);
+        // The sine rises through the middle at 2500 ms.
+        if (t > 2400 * kMs && t < 2700 * kMs && prev.p < 0.5f && s.p >= 0.5f)
+            lag_ms = float(t / kMs) - (s.p - 0.5f) / (s.p - prev.p) - 2500.0f;
+        prev = s;
+        if (t >= 1000 * kMs) {
+            v_peak = std::fmax(v_peak, std::fabs(s.v));
+            a_peak = std::fmax(a_peak, std::fabs(s.a));
+            lo = std::fmin(lo, s.p); hi = std::fmax(hi, s.p);
+            // Slow in the middle half of the swing, where the sine runs at
+            // 0.87 of its peak or more: the rest of the sawtooth.
+            if (std::fabs(s.p - 0.5f) < 0.5f * amp && std::fabs(s.v) < 0.25f * amp * w) dips += 1.0f;
+        }
+    }
+    MESSAGE("peak ", v_peak / mm, " mm/s against ", amp * w / mm, " mm/s, accel ", a_peak / mm, " against ", amp * w * w / mm, " mm/s^2, swing ", (hi - lo) / mm, " mm, dips ", dips, ", lag ", lag_ms, " ms");
+    CHECK(v_peak <= 1.3f * amp * w);
+    CHECK(dips == 0.0f);
+    CHECK((hi - lo) >= 0.95f * 2.0f * amp);
+    CHECK(lag_ms < 61.0f);   // never later than the newest sample's time
+}
+
 TEST_CASE("segments become knots at anchor plus duration with the authored end velocity") {
     const Knot k = knotFromSegment(0.7f, 250 * kMs, true, -1.5f, 1000 * kMs);
     CHECK(k.t_us == 1250 * kMs);

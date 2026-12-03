@@ -1055,6 +1055,17 @@ inline size_t renderRun(const State& s, uint64_t s_us, const Knot* kn, size_t cn
 // convergence overlaps is infeasible when it is over a ceiling, worst its
 // ratio, and the knots it passes keep its states (the next solve converges
 // on from them).
+// Paced to the sender's cadence (operator ruling 2026-12-03, kin-41e): a run
+// of two or more samples takes at least kChasePace of its mean sample period
+// from s, never past the newest's time, and launches at once (Profile::point
+// launch), so consecutive samples render as one pass near the sender's
+// speed; a lone sample is the fastest move. Constraint: at 2 periods the
+// next sample re-plans the move before its stop begins for any stop shorter
+// than a period; at 1 every move ends at rest, the sawtooth again.
+// ponytail: the cadence is read off the pending run only, so a grant latency
+// under one sample period (a lone pending sample) chases unpaced; carry the
+// previous sample's time through the engine if that case matters.
+inline constexpr float kChasePace = 2.0f;
 inline bool chaseRun(const State& s, uint64_t s_us, const Knot* kn, size_t cnt, const handles::Cfg& c, Solved* out,
                      const Limits& plan) {
     const Knot& last = kn[cnt - 1];
@@ -1062,13 +1073,16 @@ inline bool chaseRun(const State& s, uint64_t s_us, const Knot* kn, size_t cnt, 
     float over = 0.0f, ratio = 0.0f;
     uint64_t conv_us = s_us;
     Limits cap{c.lim.vmax, plan.amax, c.lim.jmax};
+    const uint64_t pace_us = cnt > 1 ? uint64_t(kChasePace * float(last.t_us - kn[0].t_us) / float(cnt - 1)) : 0;
+    const uint64_t paced_us = s_us + pace_us < last.t_us ? s_us + pace_us : last.t_us;
     // The move from s keeping share of the speed a convergence aims at.
     auto build = [&](float share) {
         float fastest = 0.0f;
         pr = Profile::converge(s, s_us, c.lim, cap, share);
         over = pr.n ? std::fmax(pr.worstRatio(c.lim, c.lo, c.hi), cap.jmax / c.lim.jmax) : 0.0f;
         conv_us = pr.n ? pr.end_us() : s_us;
-        const Profile mv = Profile::point(pr.n ? pr.atSeconds(pr.duration()) : s, last.p, conv_us, c.lim, 0.0f, &fastest);
+        const float at_least = paced_us > conv_us ? float(paced_us - conv_us) * 1e-6f : 0.0f;
+        const Profile mv = Profile::point(pr.n ? pr.atSeconds(pr.duration()) : s, last.p, conv_us, c.lim, at_least, &fastest, true);
         ratio = mv.n < 0 ? kIllegal : mv.worstRatio(c.lim, c.lo, c.hi);
         if (!(ratio <= 1.0001f) || over >= 1e29f) return false;
         if (!pr.n) { pr = mv; return true; }
