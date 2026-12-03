@@ -33,6 +33,7 @@ struct Counters {
     uint64_t windows = 0;      // solveWindow calls
     uint64_t knots = 0;        // knots rendered
     uint64_t judges = 0;       // renders (handles::render calls)
+    uint64_t pass_knots = 0;   // window knots those renders rendered (a run's origin and successor aside)
     uint64_t capped = 0;       // runs kSlackCap stopped
     uint64_t piece_judges = 0; // the solver's piece judges (overMemo)
     uint64_t memo_hits = 0;    // of those, answered by the JudgeMemo

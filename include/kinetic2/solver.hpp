@@ -12,7 +12,9 @@
 //   whose fitted piece is still over a ceiling or the window (a G1 knot
 //   whose corner ramp has no room included) is passed at its time wherever
 //   the fastest legal move toward it is (passKnot), and the knots after it
-//   render from there (kin-traw; jerk too, kin-icew: smooth over fast).
+//   render from there (kin-traw; jerk too, kin-icew: smooth over fast): a
+//   new render while the window's passes are within kOnceAfter, past that
+//   built from the pass over the render that passed it (kin-4eco).
 //   Only a HARD knot (a live jog, or the tail of a run the pass cap stopped)
 //   may land after its time, at the end of Profile::point.
 // - Every position a knot asks is held to the window 0..1 first.
@@ -117,6 +119,7 @@ struct Workspace {
     float          askSl[kWindowKnots + 2][3];
     Piece          pc[kWindowKnots + 2];     // each knot's built piece this pass (emitRun), the pass loop's
     JudgeMemo      memo;   // kept across solves: its key holds every input
+    int            passes = 0;   // the render passes this window has taken (solveWindow)
     Knot           cond[kWindowKnots];   // a run as conditioned (Config::condition)
 };
 
@@ -532,12 +535,14 @@ inline float overAll(const Piece& pc, const handles::Cfg& c) {
 // corner ramp where the two pieces at a knot differ in acceleration. A knot
 // past me (the provisional successor) shapes the corner before it and is
 // never emitted. rescue: renderRun's last pass (a ramp may end on its knot).
+// r0 > 1: from knot r0 on, after out[0..r0 - 2] (a pass-once sweep, renderRun).
 inline void emitRun(const handles::HKnot* k, const uint64_t* te, int m, int me, const Knot* kn, const State& s,
-                    const handles::Cfg& c, Solved* out, Workspace& ws, bool rescue = false) {
+                    const handles::Cfg& c, Solved* out, Workspace& ws, bool rescue = false, int r0 = 1) {
     JudgeMemo* jm = &ws.memo;
-    State st = s;
-    uint64_t st_us = te[0], sp_us = te[0];   // where the piece into knot r - 1 started: sp_us
-    for (int r = 1; r < me; ++r) {
+    State st = r0 > 1 ? State{out[r0 - 2].p, out[r0 - 2].v, out[r0 - 2].a} : s;
+    uint64_t st_us = r0 > 1 ? out[r0 - 2].t_us : te[0];
+    uint64_t sp_us = r0 > 2 ? out[r0 - 3].t_us : te[0];   // where the piece into knot r - 1 started
+    for (int r = r0; r < me; ++r) {
         const Knot& K = kn[r - 1];
         Solved& o = out[r - 1];
         o = Solved{};
@@ -628,12 +633,14 @@ inline void emitRun(const handles::HKnot* k, const uint64_t* te, int m, int me, 
         // piece the engine builds carries it exactly, unless that takes the
         // piece further over a ceiling or out of the window than the step
         // reads on the grid (every smoothness, kin-9od3, kin-4o6r). So does
-        // one at the origin, read on top of jmax: a re-plan's origin can sit
-        // on a lead ramp, brake or corner ramp at jmax (kin-icew).
-        if ((r > 1 && out[r - 2].corner) || r == 1) {
+        // one at the origin or a passed knot, read on top of jmax: a re-plan's
+        // origin can sit on a lead ramp, brake or corner ramp at jmax
+        // (kin-icew), a passed knot on its move.
+        const bool from_move = r == 1 || out[r - 2].hard;
+        if (from_move || out[r - 2].corner) {
             const uint64_t back = st_us > sp_us + kMinSpanUs ? st_us - kMinSpanUs : sp_us;
             const float grid = !(pc.T > 0.0f) ? 0.0f
-                             : r == 1 ? 1.0f + std::fabs(handles::aStartOf(pc.q) - s.a) / (c.lim.jmax * handles::kTick)
+                             : from_move ? 1.0f + std::fabs(handles::aStartOf(pc.q) - st.a) / (c.lim.jmax * handles::kTick)
                                       : std::fabs(handles::aStartOf(pc.q) - ws.pc[r - 1].at(back).a) / (c.lim.jmax * handles::kTick);
             if (pc.T > 0.0f && !pc.has_lead && pc.q.da == 0.0f && grid > 1.0f + handles::kTol) {
                 o.exact_start = true;
@@ -676,6 +683,17 @@ inline constexpr float kSlackFloor = 0.25f;
 // one that left the excess bit for bit where it was (the share does not
 // reach it) takes kSlackFloor at once. Measured basis: kin-f0yr.
 inline constexpr float kSlackStep  = 0.95f;
+// A window renders the knots after a passed knot again while it has taken
+// no more passes than one run may; past that, the run that passed it builds
+// them from the pass over its own render (pass-once, renderRun): every knot
+// renders in at most kOnceAfter + kSlackCap + 2 passes, however many knots a
+// window passes (kin-4eco).
+// Constraint: KINETIC2_ONCE_AFTER is for the suites only (a forced
+// pass-once); firmware and wasm build the default.
+#ifndef KINETIC2_ONCE_AFTER
+#define KINETIC2_ONCE_AFTER kSlackCap
+#endif
+inline constexpr int   kOnceAfter  = KINETIC2_ONCE_AFTER;
 // until_us: a successor is expected until then (Engine::expect; 0 none). The
 // newest knot, free and not a sample, then renders through toward a
 // provisional successor at rest: its speed eases from the last chord's (held
@@ -728,9 +746,112 @@ inline size_t renderRun(const State& s, uint64_t s_us, const Knot* kn, size_t cn
     for (int r = 0; r < m; ++r)
         for (int x = 0; x < 3; ++x) { if (warm <= 0 || r == 0 || r >= me) ws.last[r][x] = INFINITY; ws.ask[r][x] = 0.0f; }
     K2T_RUN(k, te, m, me, base);
+    // Judges knot r's built piece ws.pc[r] from st, the state before it, as
+    // the 1 ms grid reads it (its lead and start correction, an acceleration
+    // step into its corner ramp, the ramp, a run end's brake): ws.built[r] over
+    // every ceiling, ws.vax[r] over speed, acceleration and the window; over:
+    // the piece or ramp is over one of those. With again (a pass), what is
+    // over asks the render to tighten; null (a pass-once sweep), nothing is
+    // asked. j_end: |jerk| where the piece before ends; returns its own.
+    auto judge = [&](int r, const State& st, float j_end, bool& over, auto&& tighten, bool final, bool* again) {
+        float* built = ws.built;
+        const Solved& o = out[r - 1];
+        const Piece& pc = ws.pc[r];
+        built[r] = 0.0f;
+        ws.vax[r] = 0.0f;
+        float step_ratio = 0.0f;
+        if (pc.T > 0.0f && !o.hard) {
+            // What the 1 ms grid reads of what the engine builds: the
+            // piece with its lead and start correction, and an
+            // acceleration step where it ends into a corner ramp; a step a
+            // sample interval spans also carries the jerk beside it.
+            const float j1ms = c.lim.jmax * 1e-3f;
+            handles::Over po;
+            float w = overMemo(&ws.memo, pc.q, pc.p0, c, &po);
+            if (pc.has_lead) {
+                const handles::Over pl = profOver(pc.lead, c);
+                po = handles::Over{std::fmax(po.v, pl.v), std::fmax(po.a, pl.a), std::fmax(po.j, pl.j), std::fmax(po.x, pl.x)};
+                w = std::fmax(w, std::fmax(std::fmax(pl.v, pl.a), std::fmax(pl.j, pl.x)));
+            }
+            const float a0 = pc.has_lead ? pc.lead.end().a : st.a;
+            const float da0 = std::fabs(handles::aStartOf(pc.q) - a0);
+            const float jStart = std::fabs(handles::evalPiece(pc.q, 0.0f).j);
+            const float jBefore = pc.has_lead ? std::fabs(pc.lead.jerk[0]) : j_end;
+            if (da0 > c.lim.jmax * kStepS) step_ratio = da0 / j1ms + std::fmax(jStart, jBefore) / c.lim.jmax;
+            if (o.corner) {
+                const float da1 = std::fabs(handles::aEndOf(pc.q) - o.ramp.s0.a);
+                const float jj = std::fmax(std::fabs(handles::evalPiece(pc.q, 1.0f).j), std::fabs(o.ramp.jerk[0]));
+                if (da1 > c.lim.jmax * kStepS) step_ratio = std::fmax(step_ratio, da1 / j1ms + jj / c.lim.jmax);
+            } else if (r + 1 == me && o.v == 0.0f) {
+                // A rest end its corner ramp found no room for ends in the
+                // piece's acceleration: a brake from v = 0 is a reversal past
+                // the knot, so it is judged as the step to rest (kin-6da).
+                const float da1 = std::fabs(o.a), jj = std::fabs(handles::evalPiece(pc.q, 1.0f).j);
+                if (da1 > c.lim.jmax * kStepS) step_ratio = std::fmax(step_ratio, da1 / j1ms + jj / c.lim.jmax);
+            }
+            built[r] = std::fmax(w, step_ratio);
+            ws.vax[r] = std::fmax(po.v, std::fmax(po.a, po.x));
+            over = over || ws.vax[r] > 1.0f + handles::kTol;
+            po.j = std::fmax(po.j, step_ratio);
+            if (!o.infeasible) tighten(r, po, true, 0, pc.has_lead && r == 1);
+        }
+        if (o.corner) {
+            const handles::Over pr = profOver(o.ramp, c);
+            ws.vax[r] = std::fmax(ws.vax[r], std::fmax(pr.v, std::fmax(pr.a, pr.x)));
+            over = over || ws.vax[r] > 1.0f + handles::kTol;
+            built[r] = std::fmax(built[r], std::fmax(std::fmax(pr.v, pr.a), std::fmax(pr.j, pr.x)));
+            // Constraint: the ramp's start is the head's end, on the piece into
+            // r; when that piece is infeasible, an excess at the start (not
+            // its end, a peak inside or the window) that a tightening did not
+            // cut is the residual it forces: reported, never re-asked. Both
+            // shares answer the rest (the angle at r moves both ends).
+            unsigned resid = 0;
+            if (o.infeasible && !(pr.x > 1.0f)) {
+                const State e = Profile::step(o.ramp.s0, o.ramp.jerk[0], o.ramp.dt[0]);
+                if (std::fabs(o.ramp.s0.v) / c.lim.vmax >= pr.v && std::fabs(e.v) / c.lim.vmax < pr.v) resid |= 1u;
+                if (std::fabs(o.ramp.s0.a) / c.lim.amax >= pr.a && std::fabs(e.a) / c.lim.amax < pr.a) resid |= 2u;
+            }
+            // A ramp's jerk is exact, never read under by the u sampling
+            // a built piece is judged at: within the bar it asks nothing
+            // (a landing on a flat knot from a head that ends within
+            // kStepS of its plan reads a hair over jmax).
+            handles::Over pa = pr;
+            if (pa.j <= 1.0f + handles::kTol) pa.j = 0.0f;
+            tighten(r, pa, true, resid);
+            tighten(r + 1, pa, false, resid);
+        }
+        // A run's end starts a profile: the engine's brake, a HARD move or a
+        // chase from its state, which must stop inside the ceilings and the
+        // window (a run into a HARD knot handed it speed past vmax, kin-traw).
+        // An authored angle is held lower.
+        if (r + 1 == me && !o.hard && (o.v != 0.0f || o.a != 0.0f)) {
+            const Profile br = Profile::brake(State{o.p, o.v, o.a}, 0, c.lim);
+            const State e = br.end();
+            const float gap = o.v > 0.0f ? c.hi - o.p : o.p - c.lo, run = std::fabs(e.p - o.p);
+            const float wb = br.worstRatio(c.lim, -1e30f, 1e30f);
+            const bool out_of = e.p < c.lo - 1e-6f || e.p > c.hi + 1e-6f;
+            built[r] = std::fmax(built[r], out_of ? 1.0f + (run - gap) / (c.hi - c.lo) : wb);
+            ws.vax[r] = std::fmax(ws.vax[r], out_of ? 1.0f + (run - gap) / (c.hi - c.lo) : wb);
+            if (again && final && (out_of || wb > 1.0f + handles::kTol)) *again = true;
+            else if (again && (out_of || wb > 1.0f + handles::kTol)) {
+                if (kn[r - 1].has_v) k[r].rail *= out_of ? 0.95f * gap / run : 0.95f;
+                else if (out_of && through) k[r].vcap = std::fmin(k[r].vcap, std::fabs(o.v) * 0.95f * gap / run);
+                // A brake over a ceiling (its speed overshoots while the
+                // acceleration it enters with ramps out) caps the angle.
+                if (wb > 1.0f + handles::kTol) k[r].vcap = std::fmin(k[r].vcap, std::fabs(o.v) / wb * (1.0f - handles::kTol));
+                const float wt = std::fmax(wb, 1.0f + 2.0f * handles::kTol);
+                tighten(r, handles::Over{wt, wt, wt, 1.0f});
+                *again = true;
+            }
+        }
+        return o.corner ? std::fabs(o.ramp.jerk[0])
+             : (pc.T > 0.0f && !o.hard) ? std::fabs(handles::evalPiece(pc.q, 1.0f).j) : 0.0f;
+    };
     bool capped = false, rescue = false, early = false;
     for (int pass = 0;; ++pass) {
         K2_STAT(judges, 1);
+        K2_STAT(pass_knots, cnt);
+        ++ws.passes;
         K2T_PASS(pass, rescue);
         handles::render(k, m, c);
         emitRun(k, te, m, me, kn, s, c, out, ws, rescue);
@@ -808,104 +929,13 @@ inline size_t renderRun(const State& s, uint64_t s_us, const Knot* kn, size_t cn
                 }
             }
         };
-        float* built = ws.built;
         State st = s;
         float j_end = 0.0f;   // |jerk| where the previous piece (or its ramp) ends
         for (int r = 1; r < me; ++r) {
-            const Solved& o = out[r - 1];
-            const Piece& pc = ws.pc[r];
-            built[r] = 0.0f;
-            ws.vax[r] = 0.0f;
-            float step_ratio = 0.0f;
-            if (pc.T > 0.0f && !o.hard) {
-                // What the 1 ms grid reads of what the engine builds: the
-                // piece with its lead and start correction, and an
-                // acceleration step where it ends into a corner ramp; a step a
-                // sample interval spans also carries the jerk beside it.
-                const float j1ms = c.lim.jmax * 1e-3f;
-                handles::Over po;
-                float w = overMemo(&ws.memo, pc.q, pc.p0, c, &po);
-                if (pc.has_lead) {
-                    const handles::Over pl = profOver(pc.lead, c);
-                    po = handles::Over{std::fmax(po.v, pl.v), std::fmax(po.a, pl.a), std::fmax(po.j, pl.j), std::fmax(po.x, pl.x)};
-                    w = std::fmax(w, std::fmax(std::fmax(pl.v, pl.a), std::fmax(pl.j, pl.x)));
-                }
-                const float a0 = pc.has_lead ? pc.lead.end().a : st.a;
-                const float da0 = std::fabs(handles::aStartOf(pc.q) - a0);
-                const float jStart = std::fabs(handles::evalPiece(pc.q, 0.0f).j);
-                const float jBefore = pc.has_lead ? std::fabs(pc.lead.jerk[0]) : j_end;
-                if (da0 > c.lim.jmax * kStepS) step_ratio = da0 / j1ms + std::fmax(jStart, jBefore) / c.lim.jmax;
-                if (o.corner) {
-                    const float da1 = std::fabs(handles::aEndOf(pc.q) - o.ramp.s0.a);
-                    const float jj = std::fmax(std::fabs(handles::evalPiece(pc.q, 1.0f).j), std::fabs(o.ramp.jerk[0]));
-                    if (da1 > c.lim.jmax * kStepS) step_ratio = std::fmax(step_ratio, da1 / j1ms + jj / c.lim.jmax);
-                } else if (r + 1 == me && o.v == 0.0f) {
-                    // A rest end its corner ramp found no room for ends in the
-                    // piece's acceleration: a brake from v = 0 is a reversal past
-                    // the knot, so it is judged as the step to rest (kin-6da).
-                    const float da1 = std::fabs(o.a), jj = std::fabs(handles::evalPiece(pc.q, 1.0f).j);
-                    if (da1 > c.lim.jmax * kStepS) step_ratio = std::fmax(step_ratio, da1 / j1ms + jj / c.lim.jmax);
-                }
-                built[r] = std::fmax(w, step_ratio);
-                ws.vax[r] = std::fmax(po.v, std::fmax(po.a, po.x));
-                over = over || ws.vax[r] > 1.0f + handles::kTol;
-                po.j = std::fmax(po.j, step_ratio);
-                if (!o.infeasible) tighten(r, po, true, 0, pc.has_lead && r == 1);
-            }
-            if (o.corner) {
-                const handles::Over pr = profOver(o.ramp, c);
-                ws.vax[r] = std::fmax(ws.vax[r], std::fmax(pr.v, std::fmax(pr.a, pr.x)));
-                over = over || ws.vax[r] > 1.0f + handles::kTol;
-                built[r] = std::fmax(built[r], std::fmax(std::fmax(pr.v, pr.a), std::fmax(pr.j, pr.x)));
-                // Constraint: the ramp's start is the head's end, on the piece into
-                // r; when that piece is infeasible, an excess at the start (not
-                // its end, a peak inside or the window) that a tightening did not
-                // cut is the residual it forces: reported, never re-asked. Both
-                // shares answer the rest (the angle at r moves both ends).
-                unsigned resid = 0;
-                if (o.infeasible && !(pr.x > 1.0f)) {
-                    const State e = Profile::step(o.ramp.s0, o.ramp.jerk[0], o.ramp.dt[0]);
-                    if (std::fabs(o.ramp.s0.v) / c.lim.vmax >= pr.v && std::fabs(e.v) / c.lim.vmax < pr.v) resid |= 1u;
-                    if (std::fabs(o.ramp.s0.a) / c.lim.amax >= pr.a && std::fabs(e.a) / c.lim.amax < pr.a) resid |= 2u;
-                }
-                // A ramp's jerk is exact, never read under by the u sampling
-                // a built piece is judged at: within the bar it asks nothing
-                // (a landing on a flat knot from a head that ends within
-                // kStepS of its plan reads a hair over jmax).
-                handles::Over pa = pr;
-                if (pa.j <= 1.0f + handles::kTol) pa.j = 0.0f;
-                tighten(r, pa, true, resid);
-                tighten(r + 1, pa, false, resid);
-            }
-            // A run's end starts a profile: the engine's brake, a HARD move or a
-            // chase from its state, which must stop inside the ceilings and the
-            // window (a run into a HARD knot handed it speed past vmax, kin-traw).
-            // An authored angle is held lower.
-            if (r + 1 == me && !o.hard && (o.v != 0.0f || o.a != 0.0f)) {
-                const Profile br = Profile::brake(State{o.p, o.v, o.a}, 0, c.lim);
-                const State e = br.end();
-                const float gap = o.v > 0.0f ? c.hi - o.p : o.p - c.lo, run = std::fabs(e.p - o.p);
-                const float wb = br.worstRatio(c.lim, -1e30f, 1e30f);
-                const bool out_of = e.p < c.lo - 1e-6f || e.p > c.hi + 1e-6f;
-                built[r] = std::fmax(built[r], out_of ? 1.0f + (run - gap) / (c.hi - c.lo) : wb);
-                ws.vax[r] = std::fmax(ws.vax[r], out_of ? 1.0f + (run - gap) / (c.hi - c.lo) : wb);
-                if (final && (out_of || wb > 1.0f + handles::kTol)) again = true;
-                else if (out_of || wb > 1.0f + handles::kTol) {
-                    if (kn[r - 1].has_v) k[r].rail *= out_of ? 0.95f * gap / run : 0.95f;
-                    else if (out_of && through) k[r].vcap = std::fmin(k[r].vcap, std::fabs(o.v) * 0.95f * gap / run);
-                    // A brake over a ceiling (its speed overshoots while the
-                    // acceleration it enters with ramps out) caps the angle.
-                    if (wb > 1.0f + handles::kTol) k[r].vcap = std::fmin(k[r].vcap, std::fabs(o.v) / wb * (1.0f - handles::kTol));
-                    const float wt = std::fmax(wb, 1.0f + 2.0f * handles::kTol);
-                    tighten(r, handles::Over{wt, wt, wt, 1.0f});
-                    again = true;
-                }
-            }
-            j_end = o.corner ? std::fabs(o.ramp.jerk[0])
-                  : (pc.T > 0.0f && !o.hard) ? std::fabs(handles::evalPiece(pc.q, 1.0f).j) : 0.0f;
-            st = State{o.p, o.v, o.a};
+            j_end = judge(r, st, j_end, over, tighten, final, &again);
+            st = State{out[r - 1].p, out[r - 1].v, out[r - 1].a};
         }
-        K2T_PASS_END(k, built, me, again, over);
+        K2T_PASS_END(k, ws.built, me, again, over);
         for (int r = 0; r < m; ++r)
             for (int x = 0; x < 3; ++x)
                 if (ws.ask[r][x] > 0.0f) { ws.last[r][x] = ws.ask[r][x]; ws.lastSl[r][x] = ws.askSl[r][x]; ws.ask[r][x] = 0.0f; }
@@ -928,8 +958,9 @@ inline size_t renderRun(const State& s, uint64_t s_us, const Knot* kn, size_t cn
     // Constraint: no run renders a piece over a ceiling or the window
     // (kin-traw, kin-icew), whatever Config::trim_max: its first such knot (rf,
     // back while the state before it is not stoppable) is passKnot's, trimmed
-    // past trim_max when it must be, and the caller renders the knots after
-    // it from there: the return is the count of knots this run solved.
+    // past trim_max when it must be. The knots after it render from there:
+    // within kOnceAfter, the caller renders them again (the return is the
+    // count of knots this run solved); past it, the sweep below.
     int rf = early ? 1 : me;
     for (int r = 1; !early && r < me; ++r)
         if (ws.built[r] > bar) { rf = r; break; }
@@ -953,7 +984,29 @@ inline size_t renderRun(const State& s, uint64_t s_us, const Knot* kn, size_t cn
         if (passed) passKnot(ps, ps_us, aim, te[r] > ps_us + kMinSpanUs ? te[r] : ps_us + kMinSpanUs, c, out[r - 1]);
         else (void)hardKnot(ps, ps_us, kn[r - 1], c, out[r - 1]);
     }
-    const int done = passed ? rf : me - 1;
+    // Pass-once: in a window past kOnceAfter passes, the knots after a passed
+    // one are emitted from it over this render and judged one by one; one over
+    // a ceiling or the window is passed in turn (back while the state before
+    // it is not stoppable, never to a knot passed before).
+    const bool once = passed && ws.passes > kOnceAfter;
+    float j_end = 0.0f;   // |jerk| where the piece before r ends
+    for (int r = rf + 1, last = rf; once && r < me; ++r) {
+        emitRun(k, te, m, r + 1, kn, s, c, out, ws, rescue, r);
+        bool over = false;
+        const Solved& p = out[r - 2];
+        j_end = judge(r, State{p.p, p.v, p.a}, p.hard ? 0.0f : j_end, over, [](auto&&...) {}, false, nullptr);
+        // Kept, its piece is the one built from the pass, within the bar: the
+        // render's verdict on its own piece (from the knot passed) is moot.
+        if (!(ws.built[r] > bar)) { out[r - 1].infeasible = false; continue; }
+        int q = r;
+        while (q > last + 1 && !stoppable(State{out[q - 2].p, out[q - 2].v, out[q - 2].a}, c)) --q;
+        Knot aim = kn[q - 1];
+        if (!(ws.vax[q] > 1.0f + handles::kTol)) aim.p = out[q - 1].knot_p;
+        const Solved& pq = out[q - 2];
+        passKnot(State{pq.p, pq.v, pq.a}, pq.t_us, aim, te[q] > pq.t_us + kMinSpanUs ? te[q] : pq.t_us + kMinSpanUs, c, out[q - 1]);
+        last = r = q;
+    }
+    const int done = passed && !once ? rf : me - 1;
     K2T_RUN_END(out, done + 1);
     for (int r = 1; r <= done; ++r) {
         const Knot& K = kn[r - 1];
@@ -961,7 +1014,7 @@ inline size_t renderRun(const State& s, uint64_t s_us, const Knot* kn, size_t cn
         const size_t idx = base + size_t(r - 1);
         if (o.clamped) report(AnomalyKind::EndVelClamped, idx, o.t_us, K.p, o.v);
         const float authoredPrev = r > 1 ? kn[r - 2].p : s.p;
-        if (passed && r == rf) {
+        if (passed && r >= rf && o.hard) {
             const float prev = r > 1 ? out[r - 2].knot_p : s.p;
             const float chord = std::fabs(K.p - prev), miss = std::fabs(o.knot_p - K.p);
             out[r - 1].share = miss == 0.0f ? 1.0f : chord > c.holdEps ? std::fmax(0.0f, 1.0f - miss / chord) : 0.0f;
@@ -970,9 +1023,16 @@ inline size_t renderRun(const State& s, uint64_t s_us, const Knot* kn, size_t cn
             if (o.infeasible) report(AnomalyKind::PieceOverCeiling, idx, o.t_us, K.p, o.worst);
             continue;
         }
-        if (r < rf && k[r].dp != 0.0f && std::fabs(K.p - authoredPrev) > c.holdEps)
+        // A knot after a passed one starts where that knot was passed: off its
+        // authored position with no trim of the render's (a corner ramp from
+        // the pass), it is trimmed toward the pass and reported.
+        if (once && r > rf && out[r - 2].hard && o.share == 1.0f && std::fabs(o.knot_p - K.p) > kKnotTol) {
+            const float chord = std::fabs(K.p - out[r - 2].knot_p), miss = std::fabs(o.knot_p - K.p);
+            out[r - 1].share = chord > c.holdEps ? std::fmax(0.0f, 1.0f - miss / chord) : 0.0f;
+            if (std::fabs(K.p - authoredPrev) > c.holdEps) report(AnomalyKind::KnotTrimmed, idx, o.t_us, K.p, o.share);
+        } else if ((r < rf || passed) && k[r].dp != 0.0f && std::fabs(K.p - authoredPrev) > c.holdEps)
             report(AnomalyKind::KnotTrimmed, idx, o.t_us, K.p, o.share);
-        if (o.infeasible || (r >= rf && (r == rf || ws.built[r] > bar)))
+        if (o.infeasible || (!passed && r >= rf && (r == rf || ws.built[r] > bar)))
             report(AnomalyKind::PieceOverCeiling, idx, o.t_us, K.p, std::fmax(o.infeasible ? o.worst : 0.0f, ws.built[r]));
     }
     return size_t(done);
@@ -1083,6 +1143,7 @@ inline size_t solveWindow(const State& origin, uint64_t origin_us, const Knot* k
     c.trimLast = true;
     c.railStop = true;
     K2T_SOLVE(origin, origin_us, n, c);
+    ws.passes = 0;
     State s = origin;
     uint64_t s_us = origin_us;
     size_t i = 0;

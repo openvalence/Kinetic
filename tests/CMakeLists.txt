@@ -16,6 +16,16 @@ target_compile_options(test_kinetic2_cap4 PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-O2 -Wall -Wextra>)
 add_test(NAME test_kinetic2_cap4 COMMAND test_kinetic2_cap4 -tc=property*)
 
+# The garbage fuzz at a forced pass-once (kin-4eco): the knots after every
+# passed knot built from the pass stay inside every ceiling and the window.
+add_executable(test_kinetic2_once0 test_kinetic2.cpp)
+target_link_libraries(test_kinetic2_once0 PRIVATE kinetic::kinetic2)
+target_include_directories(test_kinetic2_once0 PRIVATE third_party)
+target_compile_definitions(test_kinetic2_once0 PRIVATE KINETIC2_ONCE_AFTER=0)
+target_compile_options(test_kinetic2_once0 PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-O2 -Wall -Wextra>)
+add_test(NAME test_kinetic2_once0 COMMAND test_kinetic2_once0 -tc=garbage*)
+
 # The handle renderer on its fixture scripts (handles_fixture.hpp, hand-kept).
 add_executable(test_kinetic2_handles test_kinetic2_handles.cpp)
 target_link_libraries(test_kinetic2_handles PRIVATE kinetic::kinetic2)

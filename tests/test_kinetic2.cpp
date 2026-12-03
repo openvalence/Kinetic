@@ -15,6 +15,9 @@
 #include <string>
 #include <vector>
 
+// Constraint: the cost counters (engine_piece.hpp) are compiled in for the
+// garbage fuzz's render bound; they only count.
+#define KINETIC2_STATS
 #include "kinetic2/engine.hpp"
 
 #ifndef KINETIC2_FINGERPRINT
@@ -2983,7 +2986,22 @@ TEST_CASE("garbage knot streams stay inside every ceiling and the window, condit
     // one tick past the newest knot first gets a v = 0 hold knot there. Jerk is
     // judged on the 1 ms grid too (kin-icew), allowing what a step under
     // kStepS (ends match, engine_piece.hpp) reads beside a ramp at jmax.
+    // Every knot of a window is rendered by at most kOnceAfter passes of the
+    // runs a passed knot re-renders and kSlackCap + 2 of its own run: no solve
+    // renders more knots than that bound, whatever it is handed (kin-4eco).
     double worstMs = 0.0;
+    const uint64_t perSolve = uint64_t(kOnceAfter + kSlackCap + 2) * kWindowKnots;
+    uint64_t worstKnots = 0, worstWindows = 0;
+    bool overBound = false;
+    auto timed = [&](auto&& f) {
+        const stats::Counters c0 = stats::g;
+        const auto t0 = std::chrono::steady_clock::now();
+        f();
+        worstMs = std::max(worstMs, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        const uint64_t dk = stats::g.pass_knots - c0.pass_knots, dw = stats::g.windows - c0.windows;
+        if (dk > worstKnots) { worstKnots = dk; worstWindows = dw; }
+        overBound = overBound || dk > dw * perSolve;
+    };
     int runs = 0, refused = 0, trimmed = 0, over = 0, violations = 0, outside = 0, jerky = 0;
     for (uint32_t run = 0; run < 720; ++run) {
         const bool segs = run >= 480;
@@ -3009,13 +3027,13 @@ TEST_CASE("garbage knot streams stay inside every ceiling and the window, condit
             while (segs && now + 60 * kMs >= next) {
                 const uint64_t start = std::max(next, now + kMs);
                 if (start >= newest + kMs) {
-                    if (e->submit(knotAt(start, newest_p, true, 0.0f), now)) newest = start; else ++refused;
+                    timed([&] { if (e->submit(knotAt(start, newest_p, true, 0.0f), now)) newest = start; else ++refused; });
                 }
                 Knot k = knotAt(start + uint64_t(r.uni(5.0f, 300.0f) * 1000.0f), r.uni(0.0f, 1.0f));
                 const int vk = r.pick(6);
                 if (vk == 1) { k.has_v = true; k.v = 0.0f; }
                 if (vk == 2) { k.has_v = true; k.v = r.uni(-1.0f, 1.0f) * cfg.limits.vmax; }
-                if (e->submit(k, now)) { newest = k.t_us; newest_p = k.p; } else ++refused;
+                timed([&] { if (e->submit(k, now)) { newest = k.t_us; newest_p = k.p; } else ++refused; });
                 const int g = r.pick(5);
                 next = k.t_us + (g == 0 ? uint64_t(r.uni(2.0f, 400.0f) * 1000.0f) : g == 1 ? uint64_t(r.uni(1.0f, 3000.0f)) : 0);
             }
@@ -3048,14 +3066,11 @@ TEST_CASE("garbage knot streams stay inside every ceiling and the window, condit
                     if (vk == 5) { k.sample = true; k.has_v = true; k.v = 0.0f; }
                     if (vk == 6) k.rest_if_last = true;
                     if (vk == 7) { k.has_v = true; k.v = r.uni(-2.0f, 2.0f) * cfg.limits.vmax; }
-                    const auto c0 = std::chrono::steady_clock::now();
-                    if (e->submit(k, now)) newest = std::max(newest, k.t_us); else ++refused;
-                    worstMs = std::max(worstMs, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count());
+                    timed([&] { if (e->submit(k, now)) newest = std::max(newest, k.t_us); else ++refused; });
                 }
             }
-            const auto c0 = std::chrono::steady_clock::now();
-            const State st = e->stateAt(0, now);
-            worstMs = std::max(worstMs, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count());
+            State st;
+            timed([&] { st = e->stateAt(0, now); });
             s.push_back(st);
             Anomaly an;
             while (e->popAnomaly(an)) { trimmed += an.kind == uint8_t(AnomalyKind::KnotTrimmed); over += an.kind == uint8_t(AnomalyKind::PieceOverCeiling); }
@@ -3070,12 +3085,14 @@ TEST_CASE("garbage knot streams stay inside every ceiling and the window, condit
         jerky += jerk;
         if (bad || out || jerk) MESSAGE((segs ? "segments seed " : "seed ") << seed << (cfg.condition ? " conditioned" : "") << ": peaks v " << pk.v / cfg.limits.vmax << " a " << pk.a / cfg.limits.amax << " j " << pk.j / cfg.limits.jmax << " of the ceilings, range " << pk.lo << ".." << pk.hi << " of " << lo << ".." << hi);
     }
-    MESSAGE(runs << " runs: " << refused << " knots refused, " << trimmed << " trimmed, " << over << " PieceOverCeiling, " << jerky << " over jmax; worst call " << worstMs << " ms");
+    MESSAGE(runs << " runs: " << refused << " knots refused, " << trimmed << " trimmed, " << over << " PieceOverCeiling, " << jerky << " over jmax; worst call "
+            << worstMs << " ms, " << worstKnots << " knots rendered over " << worstWindows << " solves (bound " << perSolve << " a solve)");
     CHECK(violations == 0);
     CHECK(outside == 0);
     CHECK(jerky == 0);
     CHECK(trimmed > 0);
     CHECK(worstMs < 2000.0);
+    CHECK_FALSE(overBound);
 }
 
 TEST_CASE("conditioner predictability: more asked never renders less, a nudge never jumps, a steady vibration never pumps") {
