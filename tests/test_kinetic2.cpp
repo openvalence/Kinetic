@@ -328,6 +328,45 @@ TEST_CASE("free knots ring by less than 0.2 percent of the window at a kink") {
     for (int i = 0; i < 6; ++i) CHECK(s[size_t(i + 1) * 100].p == doctest::Approx(ps[i]).epsilon(2e-3));
 }
 
+TEST_CASE("a stroke whose chords slow down slows down: no speed dip between its through points (kin-mauo)") {
+    // A funscript cycle: a hold, up through 0.7, a hold at the top, then down
+    // through 0.5 and 0.1 on chords of 2.73, 1.26 and 0.85 per s into a hold.
+    // The G2 angle at 0.5 alone was 3.10 per s: the next piece braked to 0.64
+    // and sped back up to 1.03 at 0.1. A dip of 15% of its chord speed is the
+    // most handles.hpp kDipSlack lets through.
+    const int ts[] = {83, 167, 267, 317, 500, 817, 934, 1017, 1101, 1201, 1251};
+    const float ps[] = {0.0f, 0.7f, 1.0f, 1.0f, 0.5f, 0.1f, 0.0f, 0.0f, 0.7f, 1.0f, 1.0f};
+    const Limits lims[] = {{1000.0f, 1e6f, 1e9f}, {6.0f, 500.0f, 1e5f}};   // free, and a 200 mm stroke
+    for (const Limits& lim : lims) {
+        CAPTURE(lim.vmax);
+        Config cfg; cfg.limits = lim;
+        Engine<> e(cfg, 0.0f);
+        for (int i = 0; i < 11; ++i) REQUIRE(e.submit(knotAt(uint64_t(ts[i]) * kMs, ps[i]), 0));
+        const auto s = sweep(e, 0, 934 * kMs);
+        float slowest = std::fabs(s[500].v), rise = 0.0f;
+        for (size_t t = 501; t <= 817; ++t) {
+            slowest = std::min(slowest, std::fabs(s[t].v));
+            rise = std::max(rise, std::fabs(s[t].v) - slowest);
+        }
+        CHECK(rise <= 1.5f * handles::kDipSlack * 1.26f);
+        CHECK(s[500].p == doctest::Approx(0.5f).epsilon(1e-3));
+        CHECK(s[817].p == doctest::Approx(0.1f).epsilon(1e-3));
+    }
+}
+
+TEST_CASE("a piece slower than both its neighbors keeps its speed dip: the script asks for it (kin-mauo)") {
+    Config cfg; cfg.limits = {1000.0f, 1e6f, 1e9f};
+    Engine<> e(cfg, 0.0f);
+    // Chords 3, 0.5, 3 per s between holds.
+    const int ts[] = {100, 200, 500, 600, 700};
+    const float ps[] = {0.0f, 0.3f, 0.45f, 0.75f, 0.75f};
+    for (int i = 0; i < 5; ++i) REQUIRE(e.submit(knotAt(uint64_t(ts[i]) * kMs, ps[i]), 0));
+    const auto s = sweep(e, 0, 700 * kMs);
+    float slowest = 1e9f;
+    for (size_t t = 210; t <= 490; ++t) slowest = std::min(slowest, std::fabs(s[t].v));
+    CHECK(slowest < 0.9f * std::min(std::fabs(s[200].v), std::fabs(s[500].v)));
+}
+
 TEST_CASE("amplitude gives: an impossible stroke is trimmed on time to the ceilings and reports the share") {
     Config cfg; cfg.limits = {2.0f, 50.0f, 5000.0f};
     Engine<> e(cfg, 0.0f);
